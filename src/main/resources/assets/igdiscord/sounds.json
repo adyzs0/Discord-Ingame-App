@@ -1,0 +1,6 @@
+{
+  "notify": {
+    "subtitle": "subtitles.igdiscord.notify",
+    "sounds": ["igdiscord:notify"]
+  }
+}

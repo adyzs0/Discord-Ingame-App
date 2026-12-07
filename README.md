@@ -8,7 +8,10 @@ Java's built-in networking - no browser, no extra libraries.
 - Read and send messages; emojis show as pictures (click the 😀 button or type `:fire:`).
 - **Ctrl+V** pastes a picture (what Screenshot Fixer copies, or any copied picture / file), or press **+** to pick a
   recent screenshot. Big pictures are turned into JPG to fit Discord's 10 MB limit.
-- Pop-up + quiet ding when someone messages you while the chat is closed (can be turned off).
+- Glass pop-up + chime when someone messages you while the chat is closed. Settings (bottom left of the window):
+  pop-ups, sound, volume, glass blur, menu button. Your own sound: put `notification.wav` in `config/igdiscord/`.
+- Discord button on the title screen and pause menu (left of the top button), besides the U key.
+- Dark glass look (blurred game behind it; turn the blur off on a weak PC).
 - Incoming calls show a pop-up - calls themselves aren't supported (see below).
 
 ## Login
