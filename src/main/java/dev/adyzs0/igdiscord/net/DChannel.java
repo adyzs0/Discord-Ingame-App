@@ -3,8 +3,12 @@ package dev.adyzs0.igdiscord.net;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A DM (type 1) or group chat (type 3). */
+/** A DM (type 1), group chat (type 3), or a server channel (text 0, category 4, announcement 5). */
 public final class DChannel {
+	/** A server channel's permission override for a role (type 0) or a member (type 1). */
+	public record Overwrite(String id, int type, long allow, long deny) {
+	}
+
 	public final String id;
 	public int type;
 	public String name;
@@ -13,6 +17,21 @@ public final class DChannel {
 	public String lastMessageId;
 	public String lastReadId;
 	public int unread;
+	/** Group chat owner. */
+	public String ownerId;
+
+	// Server channels only
+	public String guildId, parentId, topic;
+	public int position;
+	public final List<Overwrite> overwrites = new ArrayList<>();
+	/** Messages that mention you and you haven't read. */
+	public int mentions;
+	public boolean muted;
+	/** Cached result of {@link DGuild#permissions} (valid while permStamp == the server's permVersion). */
+	public long permCache;
+	public int permStamp = -1;
+	/** Why history couldn't load (e.g. no access), or null. */
+	public String historyError;
 
 	/** Loaded messages, oldest first. */
 	public final List<DMessage> messages = new ArrayList<>();
@@ -24,6 +43,14 @@ public final class DChannel {
 
 	public boolean isGroup() {
 		return type == 3;
+	}
+
+	public boolean isGuild() {
+		return guildId != null;
+	}
+
+	public boolean isCategory() {
+		return type == 4;
 	}
 
 	public String title() {
@@ -43,6 +70,8 @@ public final class DChannel {
 	}
 
 	public String iconUrl() {
+		if (isGuild())
+			return null;
 		if (isGroup()) {
 			if (icon != null && !icon.isEmpty())
 				return "https://cdn.discordapp.com/channel-icons/" + id + "/" + icon + ".png?size=64";

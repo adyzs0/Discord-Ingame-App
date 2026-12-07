@@ -3,7 +3,7 @@
   "id": "igdiscord",
   "version": "${version}",
   "name": "In-Game Discord",
-  "description": "Your Discord DMs and group chats inside Minecraft: read and send messages, emojis and screenshots without leaving the game. Lightweight - no browser.",
+  "description": "Your Discord DMs, group chats and servers inside Minecraft: read and send messages, emojis and screenshots without leaving the game. Lightweight - no browser.",
   "authors": ["adyzs0"],
   "environment": "client",
   "entrypoints": {

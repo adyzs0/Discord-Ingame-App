@@ -33,7 +33,7 @@ public final class Notify implements Toast {
 		if (!Config.get().notifications)
 			return;
 		String who = m.author == null ? "Someone" : m.author.name();
-		String title = c.isGroup() ? who + " in " + c.title() : who;
+		String title = c.isGuild() ? who + " in #" + c.title() : c.isGroup() ? who + " in " + c.title() : who;
 		String body = m.systemText() != null ? m.systemText() : m.content.isEmpty() && !m.images.isEmpty() ? "sent a picture" : m.content;
 		show(new Notify(title, body, m.author != null ? m.author.avatarUrl() : c.iconUrl(), 0xFF5865F2));
 	}
