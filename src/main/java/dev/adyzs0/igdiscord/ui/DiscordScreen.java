@@ -4144,6 +4144,11 @@ public final class DiscordScreen extends Screen {
 		return GLFW.glfwGetKey(w, GLFW.GLFW_KEY_LEFT_CONTROL) == GLFW.GLFW_PRESS || GLFW.glfwGetKey(w, GLFW.GLFW_KEY_RIGHT_CONTROL) == GLFW.GLFW_PRESS;
 	}
 
+	/** A text box (message, token, search, add friend, emoji search) is showing and has the cursor. */
+	private boolean typingInBox() {
+		return getFocused() instanceof TextFieldWidget box && box.visible && box.isFocused();
+	}
+
 	private boolean altDown() {
 		long w = MinecraftClient.getInstance().getWindow().getHandle();
 		return GLFW.glfwGetKey(w, GLFW.GLFW_KEY_LEFT_ALT) == GLFW.GLFW_PRESS || GLFW.glfwGetKey(w, GLFW.GLFW_KEY_RIGHT_ALT) == GLFW.GLFW_PRESS;
@@ -4311,9 +4316,8 @@ public final class DiscordScreen extends Screen {
 				return true;
 			}
 		}
-		// The open key closes the window again (unless you're typing).
-		if (dev.adyzs0.igdiscord.IgDiscord.openKey.matchesKey(input) && (open == null || this.input.getText().isEmpty())
-				&& getFocused() != friendField && getFocused() != searchField && getFocused() != msgSearchField && getFocused() != emojiField) {
+		// The open key closes the window again - but only when you're not typing in a box (then it's just a letter).
+		if (dev.adyzs0.igdiscord.IgDiscord.openKey.matchesKey(input) && !typingInBox()) {
 			close();
 			return true;
 		}
