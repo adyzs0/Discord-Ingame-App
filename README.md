@@ -1,4 +1,4 @@
-In-Game Discord
+# In-Game Discord
 
 Your Discord, right inside Minecraft.
 
