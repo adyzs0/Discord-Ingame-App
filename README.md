@@ -58,7 +58,9 @@ sees the server address).
 
 ## Login
 
-Paste your Discord token once. It's saved in `config/igdiscord/token.dat`, locked with Windows' own encryption
+**Easiest: "Log in with QR code"** - scan the code with the Discord app on your phone (Settings → Scan QR Code) and
+confirm there. No token to copy, no password typed in the game; the code only works for this PC (it's encrypted to
+a key made just for it). Or paste your Discord token once. It's saved in `config/igdiscord/token.dat`, locked with Windows' own encryption
 (DPAPI) so the file only works on your Windows account. It's only ever sent to Discord. "Log out" deletes it.
 
 ## Note
