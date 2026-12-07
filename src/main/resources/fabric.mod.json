@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "igdiscord",
+  "version": "${version}",
+  "name": "In-Game Discord",
+  "description": "Your Discord DMs and group chats inside Minecraft: read and send messages, emojis and screenshots without leaving the game. Lightweight - no browser.",
+  "authors": ["adyzs0"],
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.adyzs0.igdiscord.IgDiscord"]
+  },
+  "depends": {
+    "fabricloader": ">=${loader_version}",
+    "fabric-api": "*",
+    "minecraft": "~${minecraft_version}"
+  }
+}

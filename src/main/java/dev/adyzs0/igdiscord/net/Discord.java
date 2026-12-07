@@ -1,0 +1,532 @@
+package dev.adyzs0.igdiscord.net;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import net.minecraft.client.MinecraftClient;
+
+import java.io.ByteArrayOutputStream;
+import java.io.StringReader;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The connection to Discord: one WebSocket (the "gateway") for live messages, plus normal web requests for loading
+ * history and sending. Uses Java's built-in HTTP client, so nothing extra is bundled and it idles at almost no
+ * CPU / memory. Server (guild) traffic is skipped as early as possible - only DMs and group chats are kept.
+ */
+public final class Discord {
+	public enum Status {OFFLINE, CONNECTING, ONLINE, BAD_TOKEN}
+
+	private static final String API = "https://discord.com/api/v10";
+	private static final String GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
+
+	public static final Discord INSTANCE = new Discord();
+
+	public final Store store = new Store();
+	private final HttpClient http = HttpClient.newBuilder()
+			.connectTimeout(Duration.ofSeconds(10))
+			.executor(Executors.newFixedThreadPool(2, daemon("IGD net")))
+			.build();
+	private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(daemon("IGD timer"));
+
+	private volatile Status status = Status.OFFLINE;
+	private volatile String token;
+	private volatile String error;
+	private WebSocket socket;
+	private ScheduledFuture<?> heartbeat;
+	private volatile boolean acked = true;
+	private volatile int seq = -1;
+	private volatile String sessionId, resumeUrl;
+	private volatile boolean wantOnline;
+	private int retries;
+	/** Bumped on every (re)connect so callbacks from an old socket are ignored. */
+	private volatile int generation;
+
+	private Discord() {
+	}
+
+	private static java.util.concurrent.ThreadFactory daemon(String name) {
+		return r -> {
+			Thread t = new Thread(r, name);
+			t.setDaemon(true);
+			t.setPriority(Thread.MIN_PRIORITY);
+			return t;
+		};
+	}
+
+	public Status status() {
+		return status;
+	}
+
+	public String error() {
+		return error;
+	}
+
+	public boolean hasToken() {
+		return token != null;
+	}
+
+	// ---------------------------------------------------------------- connect / disconnect
+
+	public synchronized void login(String newToken) {
+		token = newToken == null ? null : newToken.trim().replace("\"", "");
+		sessionId = null;
+		seq = -1;
+		retries = 0;
+		connect();
+	}
+
+	public synchronized void logout() {
+		wantOnline = false;
+		token = null;
+		close();
+		status = Status.OFFLINE;
+		MinecraftClient.getInstance().execute(store::clear);
+	}
+
+	private synchronized void connect() {
+		if (token == null)
+			return;
+		wantOnline = true;
+		close();
+		status = Status.CONNECTING;
+		error = null;
+		int gen = ++generation;
+		String url = sessionId != null && resumeUrl != null ? resumeUrl + "/?v=10&encoding=json" : GATEWAY;
+		http.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(15)).buildAsync(URI.create(url), new Listener(gen))
+				.whenComplete((ws, err) -> {
+					if (err != null && gen == generation) {
+						error = "Can't reach Discord";
+						reconnectLater();
+					}
+				});
+	}
+
+	private synchronized void close() {
+		generation++;
+		if (heartbeat != null)
+			heartbeat.cancel(false);
+		heartbeat = null;
+		if (socket != null)
+			try {
+				socket.abort();
+			} catch (Exception ignored) {
+			}
+		socket = null;
+	}
+
+	private ScheduledFuture<?> pendingReconnect;
+
+	private synchronized void reconnectLater() {
+		if (!wantOnline || token == null)
+			return;
+		if (pendingReconnect != null && !pendingReconnect.isDone())
+			return; // already waiting to reconnect
+		status = Status.CONNECTING;
+		long delay = Math.min(30, 2L << Math.min(4, retries++));
+		pendingReconnect = timer.schedule(this::connect, delay, TimeUnit.SECONDS);
+	}
+
+	// ---------------------------------------------------------------- gateway
+
+	private final class Listener implements WebSocket.Listener {
+		private final int gen;
+		private final StringBuilder buffer = new StringBuilder();
+
+		Listener(int gen) {
+			this.gen = gen;
+		}
+
+		@Override
+		public void onOpen(WebSocket ws) {
+			synchronized (Discord.this) {
+				if (gen != generation) {
+					ws.abort();
+					return;
+				}
+				socket = ws;
+			}
+			ws.request(1);
+		}
+
+		@Override
+		public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
+			buffer.append(data);
+			if (last) {
+				String msg = buffer.toString();
+				buffer.setLength(0);
+				if (gen == generation)
+					try {
+						handle(ws, msg);
+					} catch (Exception ignored) {
+					}
+			}
+			ws.request(1);
+			return null;
+		}
+
+		@Override
+		public CompletionStage<?> onClose(WebSocket ws, int code, String reason) {
+			if (gen != generation)
+				return null;
+			if (code == 4004) { // wrong token
+				status = Status.BAD_TOKEN;
+				error = "Discord didn't accept that token";
+				wantOnline = false;
+				token = null;
+				return null;
+			}
+			if (code == 4007 || code == 4009) // bad seq / session timed out: start fresh
+				sessionId = null;
+			reconnectLater();
+			return null;
+		}
+
+		@Override
+		public void onError(WebSocket ws, Throwable error) {
+			if (gen == generation)
+				reconnectLater();
+		}
+	}
+
+	private void send(WebSocket ws, JsonObject payload) {
+		try {
+			ws.sendText(payload.toString(), true);
+		} catch (Exception ignored) {
+		}
+	}
+
+	private void handle(WebSocket ws, String text) throws Exception {
+		JsonReader r = new JsonReader(new StringReader(text));
+		r.beginObject();
+		String t = null;
+		int op = -1;
+		JsonElement d = null;
+		while (r.hasNext()) {
+			String key = r.nextName();
+			switch (key) {
+				case "t" -> t = r.peek() == JsonToken.NULL ? skipNull(r) : r.nextString();
+				case "s" -> {
+					if (r.peek() == JsonToken.NULL)
+						r.nextNull();
+					else
+						seq = r.nextInt();
+				}
+				case "op" -> op = r.nextInt();
+				case "d" -> {
+					// READY carries all your servers too - read only the parts the chat needs.
+					if ("READY".equals(t)) {
+						ready(r);
+						d = null;
+					} else if (op == 0 && t != null && !wanted(t)) {
+						r.skipValue();
+					} else {
+						d = JsonParser.parseReader(r);
+					}
+				}
+				default -> r.skipValue();
+			}
+		}
+		switch (op) {
+			case 10 -> hello(ws, d.getAsJsonObject());
+			case 11 -> acked = true;
+			case 1 -> sendHeartbeat(ws);
+			case 7 -> { // Discord asks us to reconnect
+				close();
+				connect();
+			}
+			case 9 -> { // session invalid
+				boolean resumable = d != null && d.isJsonPrimitive() && d.getAsBoolean();
+				if (!resumable)
+					sessionId = null;
+				close();
+				timer.schedule(this::connect, 2, TimeUnit.SECONDS);
+			}
+			case 0 -> {
+				if ("READY".equals(t) && d != null) // "d" came before "t": read it from the full object
+					ready(new JsonReader(new StringReader(d.toString())));
+				else
+					dispatch(t, d);
+			}
+			default -> {
+			}
+		}
+	}
+
+	private static String skipNull(JsonReader r) throws java.io.IOException {
+		r.nextNull();
+		return null;
+	}
+
+	private static boolean wanted(String t) {
+		return switch (t) {
+			case "MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_ACK", "CHANNEL_CREATE",
+				 "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE",
+				 "CALL_CREATE", "RESUMED" -> true;
+			default -> false;
+		};
+	}
+
+	private void hello(WebSocket ws, JsonObject d) {
+		long interval = d.get("heartbeat_interval").getAsLong();
+		acked = true;
+		synchronized (this) {
+			if (heartbeat != null)
+				heartbeat.cancel(false);
+			heartbeat = timer.scheduleAtFixedRate(() -> {
+				if (!acked) { // no answer to the last heartbeat: connection is dead
+					close();
+					reconnectLater();
+					return;
+				}
+				sendHeartbeat(ws);
+			}, (long) (interval * Math.random()), interval, TimeUnit.MILLISECONDS);
+		}
+		JsonObject payload = new JsonObject();
+		JsonObject data = new JsonObject();
+		data.addProperty("token", token);
+		if (sessionId != null) {
+			payload.addProperty("op", 6); // resume
+			data.addProperty("session_id", sessionId);
+			data.addProperty("seq", seq);
+		} else {
+			payload.addProperty("op", 2); // identify
+			JsonObject props = new JsonObject();
+			props.addProperty("os", "Windows");
+			props.addProperty("browser", "InGameDiscord");
+			props.addProperty("device", "");
+			data.add("properties", props);
+			data.addProperty("compress", false);
+		}
+		payload.add("d", data);
+		send(ws, payload);
+	}
+
+	private void sendHeartbeat(WebSocket ws) {
+		acked = false;
+		JsonObject p = new JsonObject();
+		p.addProperty("op", 1);
+		if (seq >= 0)
+			p.addProperty("d", seq);
+		else
+			p.add("d", com.google.gson.JsonNull.INSTANCE);
+		send(ws, p);
+	}
+
+	private void ready(JsonReader r) throws java.io.IOException {
+		JsonObject user = null;
+		JsonArray users = null, privateChannels = null;
+		JsonElement readState = null;
+		r.beginObject();
+		while (r.hasNext()) {
+			switch (r.nextName()) {
+				case "user" -> user = JsonParser.parseReader(r).getAsJsonObject();
+				case "users" -> users = JsonParser.parseReader(r).getAsJsonArray();
+				case "private_channels" -> privateChannels = JsonParser.parseReader(r).getAsJsonArray();
+				case "read_state" -> readState = JsonParser.parseReader(r);
+				case "session_id" -> sessionId = r.nextString();
+				case "resume_gateway_url" -> resumeUrl = r.nextString();
+				default -> r.skipValue(); // guilds, settings, ... (the big part)
+			}
+		}
+		r.endObject();
+		retries = 0;
+		status = Status.ONLINE;
+		JsonObject fu = user;
+		JsonArray fus = users, fpc = privateChannels;
+		JsonElement frs = readState;
+		MinecraftClient.getInstance().execute(() -> store.ready(fu, fus, fpc, frs));
+	}
+
+	private void dispatch(String t, JsonElement d) {
+		if (t == null)
+			return;
+		if ("RESUMED".equals(t)) {
+			retries = 0;
+			status = Status.ONLINE;
+			return;
+		}
+		if (d == null || !d.isJsonObject())
+			return;
+		JsonObject o = d.getAsJsonObject();
+		MinecraftClient.getInstance().execute(() -> {
+			switch (t) {
+				case "MESSAGE_CREATE" -> store.messageCreate(o);
+				case "MESSAGE_UPDATE" -> store.messageUpdate(o);
+				case "MESSAGE_DELETE" -> store.messageDelete(o);
+				case "MESSAGE_ACK" -> store.messageAck(o);
+				case "CHANNEL_CREATE", "CHANNEL_UPDATE" -> store.channel(o);
+				case "CHANNEL_DELETE" -> store.channels.remove(Json.str(o, "id"));
+				case "CHANNEL_RECIPIENT_ADD" -> {
+					DChannel c = store.channels.get(Json.str(o, "channel_id"));
+					if (c != null && o.has("user")) {
+						DUser u = store.user(o.getAsJsonObject("user"));
+						if (!c.recipients.contains(u))
+							c.recipients.add(u);
+					}
+				}
+				case "CHANNEL_RECIPIENT_REMOVE" -> {
+					DChannel c = store.channels.get(Json.str(o, "channel_id"));
+					if (c != null && o.has("user"))
+						c.recipients.removeIf(u -> u.id.equals(Json.str(o.getAsJsonObject("user"), "id")));
+				}
+				case "CALL_CREATE" -> {
+					DChannel c = store.channels.get(Json.str(o, "channel_id"));
+					if (c != null)
+						dev.adyzs0.igdiscord.ui.Notify.call(c);
+				}
+				default -> {
+				}
+			}
+		});
+	}
+
+	// ---------------------------------------------------------------- web requests
+
+	private HttpRequest.Builder request(String path) {
+		return HttpRequest.newBuilder(URI.create(API + path))
+				.timeout(Duration.ofSeconds(20))
+				.header("Authorization", token == null ? "" : token)
+				.header("User-Agent", "InGameDiscord (Minecraft mod)");
+	}
+
+	private CompletableFuture<HttpResponse<String>> call(HttpRequest req) {
+		return http.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenCompose(res -> {
+			if (res.statusCode() == 429) { // rate limited: wait and try once more
+				double wait = 1;
+				try {
+					wait = JsonParser.parseString(res.body()).getAsJsonObject().get("retry_after").getAsDouble();
+				} catch (Exception ignored) {
+				}
+				CompletableFuture<HttpResponse<String>> later = new CompletableFuture<>();
+				timer.schedule(() -> http.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+						.whenComplete((r2, e2) -> {
+							if (e2 != null)
+								later.completeExceptionally(e2);
+							else
+								later.complete(r2);
+						}), (long) (Math.min(10, wait) * 1000), TimeUnit.MILLISECONDS);
+				return later;
+			}
+			return CompletableFuture.completedFuture(res);
+		});
+	}
+
+	/** Loads the newest 50 messages of a chat, or 50 older ones. */
+	public void loadHistory(DChannel c, boolean older) {
+		if (c.loadingHistory || (older && c.noMoreHistory) || token == null)
+			return;
+		c.loadingHistory = true;
+		String path = "/channels/" + c.id + "/messages?limit=50";
+		if (older && !c.messages.isEmpty() && c.messages.get(0).id != null)
+			path += "&before=" + c.messages.get(0).id;
+		call(request(path).GET().build()).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (err == null && res.statusCode() == 200) {
+				try {
+					store.history(c, JsonParser.parseString(res.body()).getAsJsonArray(), older);
+					return;
+				} catch (Exception ignored) {
+				}
+			}
+			c.loadingHistory = false;
+			if (!older)
+				c.historyLoaded = true;
+		}));
+	}
+
+	/** Sends a message (and optionally one picture). Shows a "sending" copy right away. */
+	public void send(DChannel c, String content, byte[] image, String filename) {
+		if (token == null || ((content == null || content.isBlank()) && image == null))
+			return;
+		String nonce = Json.nonce();
+		DMessage local = new DMessage();
+		local.channelId = c.id;
+		local.author = store.me;
+		local.content = content == null ? "" : content;
+		local.nonce = nonce;
+		local.pending = true;
+		local.time = java.time.OffsetDateTime.now();
+		c.messages.add(local);
+
+		JsonObject payload = new JsonObject();
+		payload.addProperty("content", local.content);
+		payload.addProperty("nonce", nonce);
+		payload.addProperty("tts", false);
+		HttpRequest req;
+		if (image == null) {
+			req = request("/channels/" + c.id + "/messages")
+					.header("Content-Type", "application/json")
+					.POST(HttpRequest.BodyPublishers.ofString(payload.toString())).build();
+		} else {
+			JsonArray atts = new JsonArray();
+			JsonObject a = new JsonObject();
+			a.addProperty("id", 0);
+			a.addProperty("filename", filename);
+			atts.add(a);
+			payload.add("attachments", atts);
+			String boundary = "----igd" + Long.toHexString(System.nanoTime());
+			ByteArrayOutputStream body = new ByteArrayOutputStream();
+			String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
+					+ payload + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + filename
+					+ "\"\r\nContent-Type: " + (filename.endsWith(".jpg") ? "image/jpeg" : "image/png") + "\r\n\r\n";
+			body.writeBytes(head.getBytes(StandardCharsets.UTF_8));
+			body.writeBytes(image);
+			body.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+			req = request("/channels/" + c.id + "/messages")
+					.timeout(Duration.ofSeconds(90))
+					.header("Content-Type", "multipart/form-data; boundary=" + boundary)
+					.POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())).build();
+			local.content = local.content.isEmpty() ? "[sending picture...]" : local.content + "  [+ picture]";
+		}
+		call(req).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (err != null || res.statusCode() >= 300) {
+				local.failed = true;
+				local.pending = false;
+				local.content = local.content + "   (not sent" + (res != null ? " - " + reason(res) : "") + ")";
+			}
+		}));
+	}
+
+	private static String reason(HttpResponse<String> res) {
+		try {
+			JsonObject o = JsonParser.parseString(res.body()).getAsJsonObject();
+			if (o.has("message"))
+				return o.get("message").getAsString();
+		} catch (Exception ignored) {
+		}
+		return "error " + res.statusCode();
+	}
+
+	/** Marks a chat as read on Discord too (like opening it on your PC). */
+	public void markRead(DChannel c) {
+		if (token == null || c.lastMessageId == null)
+			return;
+		c.lastReadId = c.lastMessageId;
+		c.unread = 0;
+		call(request("/channels/" + c.id + "/messages/" + c.lastMessageId + "/ack")
+				.header("Content-Type", "application/json")
+				.POST(HttpRequest.BodyPublishers.ofString("{\"token\":null}")).build());
+	}
+
+	/** Downloads raw bytes (pictures). */
+	public CompletableFuture<byte[]> download(String url) {
+		return http.sendAsync(HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
+						.header("User-Agent", "InGameDiscord (Minecraft mod)").GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+				.thenApply(res -> res.statusCode() == 200 ? res.body() : null);
+	}
+}

@@ -1,0 +1,49 @@
+package dev.adyzs0.igdiscord.net;
+
+import com.google.gson.JsonObject;
+
+/** A Discord user (only what the chat needs). */
+public final class DUser {
+	public final String id;
+	public String username;
+	public String globalName;
+	public String avatar;
+
+	public DUser(String id) {
+		this.id = id;
+	}
+
+	public static DUser from(JsonObject o) {
+		DUser u = new DUser(Json.str(o, "id"));
+		u.update(o);
+		return u;
+	}
+
+	public void update(JsonObject o) {
+		if (o.has("username"))
+			username = Json.str(o, "username");
+		if (o.has("global_name"))
+			globalName = Json.str(o, "global_name");
+		if (o.has("avatar"))
+			avatar = Json.str(o, "avatar");
+	}
+
+	/** Display name (their nickname if they set one, otherwise their username). */
+	public String name() {
+		if (globalName != null && !globalName.isEmpty())
+			return globalName;
+		return username == null ? "Unknown" : username;
+	}
+
+	public String avatarUrl() {
+		if (avatar != null && !avatar.isEmpty())
+			return "https://cdn.discordapp.com/avatars/" + id + "/" + avatar + ".png?size=64";
+		long n;
+		try {
+			n = (Long.parseLong(id) >> 22) % 6;
+		} catch (NumberFormatException e) {
+			n = 0;
+		}
+		return "https://cdn.discordapp.com/embed/avatars/" + n + ".png";
+	}
+}
