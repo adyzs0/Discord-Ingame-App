@@ -8,19 +8,18 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.font.TextRenderer;
 import net.minecraft.client.gl.RenderPipelines;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.sound.PositionedSoundInstance;
 import net.minecraft.client.toast.Toast;
 import net.minecraft.client.toast.ToastManager;
-import net.minecraft.sound.SoundEvents;
 
-/** Small pop-ups in the corner: a new message, or an incoming call. */
+/** Glass pop-ups in the corner: a new message, or an incoming call. */
 public final class Notify implements Toast {
-	private static final int W = 200, H = 34;
+	private static final int W = 220, H = 38, SHOW_MS = 5000;
 
 	private final String title, text, iconUrl;
 	private final int accent;
-	private long start = -1;
+	private long start = -1, shown;
 	private Visibility visibility = Visibility.SHOW;
+	private float progress = 1f;
 
 	private Notify(String title, String text, String iconUrl, int accent) {
 		this.title = title;
@@ -45,8 +44,7 @@ public final class Notify implements Toast {
 	private static void show(Notify n) {
 		MinecraftClient mc = MinecraftClient.getInstance();
 		mc.getToastManager().add(n);
-		if (Config.get().sound)
-			mc.getSoundManager().play(PositionedSoundInstance.ui(SoundEvents.BLOCK_NOTE_BLOCK_PLING.value(), 1.8f, 0.35f));
+		Chime.play();
 	}
 
 	@Override
@@ -68,24 +66,37 @@ public final class Notify implements Toast {
 	public void update(ToastManager manager, long time) {
 		if (start < 0)
 			start = time;
-		visibility = time - start < 5000 * manager.getNotificationDisplayTimeMultiplier() ? Visibility.SHOW : Visibility.HIDE;
+		double total = SHOW_MS * manager.getNotificationDisplayTimeMultiplier();
+		shown = time - start;
+		visibility = shown < total ? Visibility.SHOW : Visibility.HIDE;
+		progress = (float) Math.max(0, Math.min(1, 1 - shown / total));
 	}
 
 	@Override
 	public void draw(DrawContext ctx, TextRenderer tr, long startTime) {
-		ctx.fill(0, 0, W, H, 0xF0111214);
-		ctx.fill(0, 0, 2, H, accent);
-		int size = 22, scale = RemoteImages.guiScale();
+		// Dark glass card: rounded corners, faint light edge, soft top sheen, accent strip.
+		Glass.panel(ctx, 0, 0, W, H, 0xE0101115);
+		ctx.fillGradient(1, 1, W - 1, H / 2, 0x14FFFFFF, 0x00FFFFFF);
+		Glass.edge(ctx, 0, 0, W, H, 0x30FFFFFF);
+		ctx.fill(2, 4, 4, H - 4, accent);
+		int size = 24, scale = RemoteImages.guiScale(), ix = 9, iy = (H - size) / 2;
 		RemoteImages.Loaded icon = RemoteImages.get(iconUrl, size * scale, size * scale);
 		if (icon != null)
-			ctx.drawTexture(RenderPipelines.GUI_TEXTURED, icon.id(), 7, 6, 0f, 0f, size, size, icon.width(), icon.height(), icon.width(), icon.height());
+			ctx.drawTexture(RenderPipelines.GUI_TEXTURED, icon.id(), ix, iy, 0f, 0f, size, size, icon.width(), icon.height(), icon.width(), icon.height());
 		else
-			ctx.fill(7, 6, 7 + size, 6 + size, 0xFF2B2D31);
-		int tx = 7 + size + 6, max = W - tx - 6;
-		ctx.drawText(tr, tr.trimToWidth(title, max), tx, 7, 0xFFFFFFFF, false);
+			Glass.panel(ctx, ix, iy, ix + size, iy + size, 0xFF2B2D31);
+		Glass.roundCorners(ctx, ix, iy, ix + size, iy + size, 0xE0101115);
+		int tx = ix + size + 7, max = W - tx - 8;
+		String when = "now";
+		int ww = tr.getWidth(when);
+		ctx.drawText(tr, tr.trimToWidth(title, max - ww - 6), tx, 8, 0xFFFFFFFF, false);
+		ctx.drawText(tr, when, W - 8 - ww, 8, 0xFF80848E, false);
 		String body = text.replace('\n', ' ');
 		if (tr.getWidth(body) > max)
 			body = tr.trimToWidth(body, max - tr.getWidth("...")) + "...";
-		ctx.drawText(tr, body, tx, 19, 0xFFB5BAC1, false);
+		ctx.drawText(tr, body, tx, 21, 0xFFB5BAC1, false);
+		// Time left
+		ctx.fill(6, H - 3, W - 6, H - 2, 0x18FFFFFF);
+		ctx.fill(6, H - 3, 6 + Math.round((W - 12) * progress), H - 2, (accent & 0x00FFFFFF) | 0xA0000000);
 	}
 }

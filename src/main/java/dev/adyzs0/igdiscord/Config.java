@@ -14,8 +14,14 @@ public final class Config {
 
 	/** Pop-up when a message arrives while the chat is closed. */
 	public boolean notifications = true;
-	/** Quiet ding with the pop-up. */
+	/** Chime with the pop-up. Put a notification.wav next to settings.json to use your own sound. */
 	public boolean sound = true;
+	/** Chime volume, 0 - 1 (also follows the game's master volume). */
+	public float soundVolume = 0.7f;
+	/** Frosted-glass blur behind the window (turn off on a weak PC). */
+	public boolean blur = true;
+	/** Discord button on the title screen and pause menu. */
+	public boolean menuButton = true;
 	/** Connect when the game starts (otherwise when you first open the chat). */
 	public boolean connectOnStart = true;
 
@@ -43,6 +49,10 @@ public final class Config {
 	}
 
 	private static Path file() {
-		return FabricLoader.getInstance().getConfigDir().resolve("igdiscord").resolve("settings.json");
+		return dir().resolve("settings.json");
+	}
+
+	public static Path dir() {
+		return FabricLoader.getInstance().getConfigDir().resolve("igdiscord");
 	}
 }
