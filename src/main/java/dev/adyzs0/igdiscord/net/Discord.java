@@ -27,7 +27,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * The connection to Discord: one WebSocket (the "gateway") for live messages, plus normal web requests for loading
  * history and sending. Uses Java's built-in HTTP client, so nothing extra is bundled and it idles at almost no
- * CPU / memory. Server (guild) traffic is skipped as early as possible - only DMs and group chats are kept.
+ * CPU / memory. From servers only the parts the chat shows are kept (names, icons, roles, text channels); emojis,
+ * stickers, presences etc. are dropped as soon as they arrive.
  */
 public final class Discord {
 	public enum Status {OFFLINE, CONNECTING, ONLINE, BAD_TOKEN}
@@ -204,11 +205,18 @@ public final class Discord {
 		}
 	}
 
-	private void send(WebSocket ws, JsonObject payload) {
-		try {
-			ws.sendText(payload.toString(), true);
-		} catch (Exception ignored) {
-		}
+	/** The last send still going out: the next one waits for it (Java's WebSocket allows only one at a time). */
+	private CompletableFuture<?> lastSend = CompletableFuture.completedFuture(null);
+
+	private synchronized void send(WebSocket ws, JsonObject payload) {
+		String text = payload.toString();
+		lastSend = lastSend.handle((v, e) -> null).thenCompose(v -> {
+			try {
+				return ws.sendText(text, true);
+			} catch (Exception e) {
+				return CompletableFuture.completedFuture(null);
+			}
+		});
 	}
 
 	private void handle(WebSocket ws, String text) throws Exception {
@@ -277,7 +285,9 @@ public final class Discord {
 		return switch (t) {
 			case "MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE", "MESSAGE_ACK", "CHANNEL_CREATE",
 				 "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE",
-				 "CALL_CREATE", "RESUMED" -> true;
+				 "CALL_CREATE", "RESUMED", "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE", "GUILD_ROLE_CREATE",
+				 "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_MEMBERS_CHUNK",
+				 "GUILD_MEMBER_LIST_UPDATE", "USER_SETTINGS_UPDATE" -> true;
 			default -> false;
 		};
 	}
@@ -328,10 +338,21 @@ public final class Discord {
 		send(ws, p);
 	}
 
+	/** Parts of a server object the chat never uses (dropped right away to save memory). */
+	private static final String[] HEAVY = {"emojis", "stickers", "presences", "voice_states", "threads",
+			"activity_instances", "guild_scheduled_events", "stage_instances", "embedded_activities", "soundboard_sounds"};
+
+	private static JsonObject slimGuild(JsonObject g) {
+		for (String k : HEAVY)
+			g.remove(k);
+		return g;
+	}
+
 	private void ready(JsonReader r) throws java.io.IOException {
 		JsonObject user = null;
-		JsonArray users = null, privateChannels = null;
-		JsonElement readState = null;
+		JsonArray users = null, privateChannels = null, mergedMembers = null;
+		JsonElement readState = null, guildSettings = null;
+		java.util.List<JsonObject> guilds = new java.util.ArrayList<>();
 		r.beginObject();
 		while (r.hasNext()) {
 			switch (r.nextName()) {
@@ -339,18 +360,35 @@ public final class Discord {
 				case "users" -> users = JsonParser.parseReader(r).getAsJsonArray();
 				case "private_channels" -> privateChannels = JsonParser.parseReader(r).getAsJsonArray();
 				case "read_state" -> readState = JsonParser.parseReader(r);
+				case "guilds" -> { // one server at a time, slimmed down before the next is read
+					r.beginArray();
+					while (r.hasNext()) {
+						JsonElement g = JsonParser.parseReader(r);
+						if (g.isJsonObject())
+							guilds.add(slimGuild(g.getAsJsonObject()));
+					}
+					r.endArray();
+				}
+				case "merged_members" -> mergedMembers = JsonParser.parseReader(r).getAsJsonArray();
+				case "user_settings" -> { // only your status (online / idle / dnd / invisible) is needed
+					JsonElement us = JsonParser.parseReader(r);
+					if (us.isJsonObject() && us.getAsJsonObject().has("status"))
+						presenceStatus = Json.str(us.getAsJsonObject(), "status");
+				}
+				case "user_guild_settings" -> guildSettings = JsonParser.parseReader(r);
 				case "session_id" -> sessionId = r.nextString();
 				case "resume_gateway_url" -> resumeUrl = r.nextString();
-				default -> r.skipValue(); // guilds, settings, ... (the big part)
+				default -> r.skipValue(); // settings, relationships, ...
 			}
 		}
 		r.endObject();
 		retries = 0;
 		status = Status.ONLINE;
+		session++; // a new session starts with no "Playing": Presence sends it again
 		JsonObject fu = user;
-		JsonArray fus = users, fpc = privateChannels;
-		JsonElement frs = readState;
-		MinecraftClient.getInstance().execute(() -> store.ready(fu, fus, fpc, frs));
+		JsonArray fus = users, fpc = privateChannels, fmm = mergedMembers;
+		JsonElement frs = readState, fgs = guildSettings;
+		MinecraftClient.getInstance().execute(() -> store.ready(fu, fus, fpc, frs, guilds, fmm, fgs));
 	}
 
 	private void dispatch(String t, JsonElement d) {
@@ -371,7 +409,18 @@ public final class Discord {
 				case "MESSAGE_DELETE" -> store.messageDelete(o);
 				case "MESSAGE_ACK" -> store.messageAck(o);
 				case "CHANNEL_CREATE", "CHANNEL_UPDATE" -> store.channel(o);
-				case "CHANNEL_DELETE" -> store.channels.remove(Json.str(o, "id"));
+				case "CHANNEL_DELETE" -> store.channelDelete(o);
+				case "GUILD_CREATE", "GUILD_UPDATE" -> store.guild(slimGuild(o));
+				case "GUILD_DELETE" -> store.guildDelete(o);
+				case "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE" -> store.roleEvent(o, false);
+				case "GUILD_ROLE_DELETE" -> store.roleEvent(o, true);
+				case "GUILD_MEMBER_UPDATE" -> store.memberUpdate(o);
+				case "GUILD_MEMBERS_CHUNK" -> store.membersChunk(o);
+				case "GUILD_MEMBER_LIST_UPDATE" -> store.memberList(o);
+				case "USER_SETTINGS_UPDATE" -> {
+					if (o.has("status") && !o.get("status").isJsonNull())
+						presenceStatus = Json.str(o, "status");
+				}
 				case "CHANNEL_RECIPIENT_ADD" -> {
 					DChannel c = store.channels.get(Json.str(o, "channel_id"));
 					if (c != null && o.has("user")) {
@@ -439,13 +488,16 @@ public final class Discord {
 			if (err == null && res.statusCode() == 200) {
 				try {
 					store.history(c, JsonParser.parseString(res.body()).getAsJsonArray(), older);
+					c.historyError = null;
 					return;
 				} catch (Exception ignored) {
 				}
 			}
 			c.loadingHistory = false;
-			if (!older)
+			if (!older) {
 				c.historyLoaded = true;
+				c.historyError = err != null ? "Can't reach Discord" : res.statusCode() == 403 ? "You can't see messages in this channel" : null;
+			}
 		}));
 	}
 
@@ -518,9 +570,111 @@ public final class Discord {
 			return;
 		c.lastReadId = c.lastMessageId;
 		c.unread = 0;
+		c.mentions = 0;
 		call(request("/channels/" + c.id + "/messages/" + c.lastMessageId + "/ack")
 				.header("Content-Type", "application/json")
 				.POST(HttpRequest.BodyPublishers.ofString("{\"token\":null}")).build());
+	}
+
+	/** Loads Discord's "recent mentions" list (messages that mention you, newest first). */
+	public void loadMentions() {
+		if (token == null || store.mentionsLoading)
+			return;
+		store.mentionsLoading = true;
+		call(request("/users/@me/mentions?limit=25&roles=true&everyone=true").GET().build())
+				.whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+					if (err == null && res.statusCode() == 200)
+						try {
+							store.mentions(JsonParser.parseString(res.body()).getAsJsonArray());
+							return;
+						} catch (Exception ignored) {
+						}
+					store.mentionsLoading = false;
+					store.mentionsLoaded = true;
+				}));
+	}
+
+	/** Asks for the member list of a server channel (arrives as GUILD_MEMBER_LIST_UPDATE). First 100 rows. */
+	public void requestMemberList(DGuild g, DChannel c) {
+		g.memberList.clear();
+		g.memberListChannel = c.id;
+		JsonObject d = new JsonObject();
+		d.addProperty("guild_id", g.id);
+		d.addProperty("typing", true);
+		d.addProperty("activities", false);
+		d.addProperty("threads", false);
+		JsonObject channels = new JsonObject();
+		JsonArray ranges = new JsonArray(), range = new JsonArray();
+		range.add(0);
+		range.add(99);
+		ranges.add(range);
+		channels.add(c.id, ranges);
+		d.add("channels", channels);
+		gateway(14, d);
+	}
+
+	/** Searches a server's members by name (for @ suggestions; arrives as GUILD_MEMBERS_CHUNK). */
+	public void searchMembers(DGuild g, String query) {
+		JsonObject d = new JsonObject();
+		JsonArray ids = new JsonArray();
+		ids.add(g.id);
+		d.add("guild_id", ids);
+		d.addProperty("query", query);
+		d.addProperty("limit", 10);
+		d.addProperty("presences", false);
+		gateway(8, d);
+	}
+
+	private void gateway(int op, JsonObject d) {
+		WebSocket ws;
+		synchronized (this) {
+			ws = socket;
+		}
+		if (ws == null || status != Status.ONLINE)
+			return;
+		JsonObject p = new JsonObject();
+		p.addProperty("op", op);
+		p.add("d", d);
+		send(ws, p);
+	}
+
+	/** Your chosen status, kept as it is when "Playing Minecraft" is sent (so invisible stays invisible). */
+	private volatile String presenceStatus = "online";
+	private volatile int session;
+
+	public String presenceStatus() {
+		return presenceStatus;
+	}
+
+	/** Counts READYs, so the game status can be sent again after a fresh connection. */
+	public int session() {
+		return session;
+	}
+
+	/** Shows "Playing Minecraft" on your profile, with optional details / state lines under it. */
+	public void setActivity(String details, String state, long startMs) {
+		JsonObject act = new JsonObject();
+		act.addProperty("name", "Minecraft");
+		act.addProperty("type", 0); // Playing
+		if (details != null && !details.isBlank())
+			act.addProperty("details", cut(details));
+		if (state != null && !state.isBlank())
+			act.addProperty("state", cut(state));
+		JsonObject ts = new JsonObject();
+		ts.addProperty("start", startMs);
+		act.add("timestamps", ts);
+		JsonArray acts = new JsonArray();
+		acts.add(act);
+		JsonObject d = new JsonObject();
+		d.addProperty("status", presenceStatus);
+		d.addProperty("since", 0);
+		d.add("activities", acts);
+		d.addProperty("afk", false);
+		gateway(3, d);
+	}
+
+	private static String cut(String s) {
+		return s.length() > 128 ? s.substring(0, 128) : s;
 	}
 
 	/** Downloads raw bytes (pictures). */

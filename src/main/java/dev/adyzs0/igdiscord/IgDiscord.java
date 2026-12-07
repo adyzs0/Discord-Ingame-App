@@ -38,6 +38,7 @@ public final class IgDiscord implements ClientModInitializer {
 		}
 
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
+			Presence.tick(client);
 			while (openKey.wasPressed()) {
 				if (client.currentScreen == null || !(client.currentScreen instanceof DiscordScreen))
 					client.setScreen(new DiscordScreen(client.currentScreen));

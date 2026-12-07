@@ -20,6 +20,8 @@ public final class DMessage {
 
 	public String id;
 	public String channelId;
+	/** Set for server messages. */
+	public String guildId;
 	public DUser author;
 	public String content = "";
 	public OffsetDateTime time;
@@ -38,8 +40,14 @@ public final class DMessage {
 		m.channelId = Json.str(o, "channel_id");
 		m.type = o.has("type") && !o.get("type").isJsonNull() ? o.get("type").getAsInt() : 0;
 		m.nonce = Json.str(o, "nonce");
+		m.guildId = Json.str(o, "guild_id");
 		if (o.has("author") && o.get("author").isJsonObject())
 			m.author = store.user(o.getAsJsonObject("author"));
+		// Remember mentioned people so <@id> shows their name.
+		if (o.has("mentions") && o.get("mentions").isJsonArray())
+			for (JsonElement e : o.getAsJsonArray("mentions"))
+				if (e.isJsonObject())
+					store.user(e.getAsJsonObject());
 		m.update(o, store);
 		return m;
 	}
@@ -97,6 +105,8 @@ public final class DMessage {
 			case 4 -> who + " changed the group name";
 			case 5 -> who + " changed the group icon";
 			case 6 -> who + " pinned a message";
+			case 7 -> who + " joined the server";
+			case 8 -> who + " boosted the server";
 			default -> null;
 		};
 	}
