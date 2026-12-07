@@ -42,7 +42,8 @@ public final class Presence {
 		// Pictures need your own Discord app: "minecraft" from its art assets, or the server's icon when it's shown.
 		Config cfg = Config.get();
 		String appId = cfg.statusPicture && cfg.statusAppId != null && cfg.statusAppId.matches("\\d{15,21}") ? cfg.statusAppId : null;
-		String large = appId == null ? null : "minecraft", small = null;
+		String mcPic = appId == null ? null : minecraftAsset(d, appId); // the "minecraft" picture's id, or null
+		String large = mcPic, small = null;
 		if (appId != null && state != null) {
 			String icon = ICONS.get(state);
 			if (icon == null && !ICONS.containsKey(state)) {
@@ -55,10 +56,10 @@ public final class Presence {
 			}
 			if (icon != null) {
 				large = icon;
-				small = "minecraft";
+				small = mcPic;
 			}
 		}
-		String key = d.session() + "|" + d.presenceStatus() + "|" + details + "|" + state + "|" + appId + "|" + large;
+		String key = d.session() + "|" + d.presenceStatus() + "|" + details + "|" + state + "|" + appId + "|" + large + "|" + small;
 		if (key.equals(lastKey))
 			return;
 		lastKey = key;
@@ -67,4 +68,29 @@ public final class Presence {
 
 	/** Server address -> its icon as a status picture ("mp:..."), or null while loading / if it failed. */
 	private static final java.util.Map<String, String> ICONS = new java.util.HashMap<>();
+
+	// The "minecraft" art asset of your Discord app: Discord wants its id here, not its name (a name shows up black).
+	private static String assetsApp, minecraftId;
+	private static long assetsAsked;
+
+	private static String minecraftAsset(Discord d, String appId) {
+		long now = System.currentTimeMillis();
+		// Ask once per app id; if it wasn't there (just uploaded?), ask again every 2 minutes.
+		if (!appId.equals(assetsApp) || (minecraftId == null && now - assetsAsked > 120_000)) {
+			if (!appId.equals(assetsApp))
+				minecraftId = null;
+			assetsApp = appId;
+			assetsAsked = now;
+			d.appAssets(appId, map -> {
+				if (!appId.equals(assetsApp))
+					return;
+				String id = map.get("minecraft");
+				if (id != null && !id.equals(minecraftId)) {
+					minecraftId = id;
+					lastKey = null; // send again with the picture
+				}
+			});
+		}
+		return minecraftId;
+	}
 }

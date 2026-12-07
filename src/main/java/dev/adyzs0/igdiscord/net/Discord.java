@@ -743,6 +743,27 @@ public final class Discord {
 		}));
 	}
 
+	/**
+	 * Your Discord app's art assets: name -> id. A status sent from here needs the picture's id (only Discord's own
+	 * game SDK turns names into ids), so "minecraft" is looked up once. Calls back with an empty map if it fails.
+	 */
+	public void appAssets(String appId, java.util.function.Consumer<java.util.Map<String, String>> done) {
+		call(request("/oauth2/applications/" + appId + "/assets").GET().build()).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			java.util.Map<String, String> map = new java.util.HashMap<>();
+			if (err == null && res.statusCode() == 200)
+				try {
+					for (JsonElement e : JsonParser.parseString(res.body()).getAsJsonArray()) {
+						JsonObject a = e.getAsJsonObject();
+						String name = Json.str(a, "name"), id = Json.str(a, "id");
+						if (name != null && id != null)
+							map.put(name.toLowerCase(java.util.Locale.ROOT), id);
+					}
+				} catch (Exception ignored) {
+				}
+			done.accept(map);
+		}));
+	}
+
 	/** Turns a picture link into one your status can show (through your Discord app): "mp:..." or null. */
 	public void externalAsset(String appId, String url, java.util.function.Consumer<String> done) {
 		JsonObject body = new JsonObject();
