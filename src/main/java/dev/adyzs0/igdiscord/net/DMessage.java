@@ -34,6 +34,11 @@ public final class DMessage {
 	/** The message this one replies to (name + short text), if any. */
 	public DUser replyAuthor;
 	public String replyText;
+	/** What a message we sent was made of, so it can be sent again if it failed. */
+	public String retryText, retryFilename;
+	public byte[] retryImage;
+	public DMessage retryReply;
+	public boolean retryPing;
 	/** Local copy shown while sending. */
 	public boolean pending, failed;
 
