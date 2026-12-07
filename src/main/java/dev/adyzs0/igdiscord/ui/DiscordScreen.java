@@ -74,7 +74,7 @@ public final class DiscordScreen extends Screen {
 	/** Collapsed server categories. */
 	private static final Set<String> COLLAPSED = new HashSet<>();
 	private static final DateTimeFormatter HM = DateTimeFormatter.ofPattern("HH:mm");
-	private static final DateTimeFormatter DMHM = DateTimeFormatter.ofPattern("dd/MM HH:mm");
+	private static final DateTimeFormatter DMHM = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
 
 	private final Screen parent;
 	private final Discord discord = Discord.INSTANCE;
@@ -85,11 +85,14 @@ public final class DiscordScreen extends Screen {
 	/** Server shown in the sidebar, or null for your DMs. */
 	private DGuild guild;
 	/** What the big right part shows: the open chat, your mentions, settings or friends. */
-	private enum Pane {CHAT, MENTIONS, SETTINGS, FRIENDS}
+	private enum Pane {CHAT, MENTIONS, SETTINGS, FRIENDS, SEARCH, PINS}
 
 	private Pane pane = Pane.CHAT;
 	// Server search, friends' "Add" box
-	private TextFieldWidget searchField, friendField;
+	private TextFieldWidget searchField, friendField, msgSearchField;
+	/** Unsent text per chat (kept while the game runs). */
+	private static final Map<String, String> DRAFTS = new HashMap<>();
+	private String lastTypedText = "";
 	private boolean searchOpen;
 	/** Friends tab: 0 online, 1 all, 2 pending, 3 add. */
 	private int friendTab;
@@ -157,11 +160,16 @@ public final class DiscordScreen extends Screen {
 		void set(double v);
 	}
 
-	/** A piece of a laid-out line: text or an emoji picture at x. */
-	private record Seg(int x, String text, String emojiUrl) {
+	/** A piece of a laid-out line: text, an emoji picture, or a link, at x. */
+	private record Seg(int x, String text, String emojiUrl, String url) {
 	}
 
-	private record Layout(int width, String content, List<List<Seg>> lines, List<int[]> imageSizes, int height) {
+	/** One line of a link preview (url set = clickable title). */
+	private record EmbedLine(String text, int color, String url) {
+	}
+
+	private record Layout(int width, String content, String extrasKey, List<List<Seg>> lines, List<int[]> imageSizes,
+						  List<EmbedLine> embedLines, int height) {
 	}
 
 	public DiscordScreen(Screen parent) {
@@ -261,7 +269,7 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private int msgBottom() {
-		return inputY() - (attachment != null || attachmentStatus != null ? 44 : 4) - (editing != null || replyingTo != null ? 14 : 0);
+		return inputY() - (attachment != null || attachmentStatus != null ? 44 : 4) - (editing != null || replyingTo != null ? 14 : 0) - 9;
 	}
 
 	private boolean loggedIn() {
@@ -304,6 +312,20 @@ public final class DiscordScreen extends Screen {
 		friendField.setPlaceholder(Text.literal("Their username"));
 		friendField.setText(oldFriend);
 		addDrawableChild(friendField);
+		String oldMsgSearch = msgSearchField == null ? "" : msgSearchField.getText();
+		msgSearchField = new TextFieldWidget(textRenderer, 0, 0, 180, 10, Text.empty());
+		msgSearchField.setMaxLength(200);
+		msgSearchField.setDrawsBackground(false);
+		msgSearchField.setPlaceholder(Text.literal("Search messages"));
+		msgSearchField.setText(oldMsgSearch);
+		addDrawableChild(msgSearchField);
+		String oldEmoji = emojiField == null ? "" : emojiField.getText();
+		emojiField = new TextFieldWidget(textRenderer, 0, 0, 140, 10, Text.empty());
+		emojiField.setMaxLength(40);
+		emojiField.setDrawsBackground(false);
+		emojiField.setPlaceholder(Text.literal("Find an emoji"));
+		emojiField.setText(oldEmoji);
+		addDrawableChild(emojiField);
 		if (!restored) { // bring back the server / chat you had open last time
 			restored = true;
 			membersOpen = navMembersOpen;
@@ -326,7 +348,10 @@ public final class DiscordScreen extends Screen {
 		boolean friendsAdd = !login && pane == Pane.FRIENDS && friendTab == 3;
 		friendField.visible = friendField.active = friendsAdd;
 		searchField.visible = searchField.active = !login && searchOpen;
-		setFocused(login ? tokenField : searchOpen ? searchField : friendsAdd ? friendField : input);
+		msgSearchField.visible = msgSearchField.active = !login && pane == Pane.SEARCH && !searchOpen;
+		emojiField.visible = emojiField.active = !login && emojiPicker && (reactTarget != null || (chatShown() && open != null));
+		setFocused(login ? tokenField : searchOpen ? searchField : emojiField.visible ? emojiField : friendsAdd ? friendField
+				: msgSearchField.visible ? msgSearchField : input);
 	}
 
 	@Override
@@ -366,7 +391,9 @@ public final class DiscordScreen extends Screen {
 		boolean login = !loggedIn();
 		railTip = null;
 		if (tokenField.visible != login || input.visible != (!login && open != null && chatShown())
-				|| searchField.visible != (!login && searchOpen) || friendField.visible != (!login && pane == Pane.FRIENDS && friendTab == 3))
+				|| searchField.visible != (!login && searchOpen) || friendField.visible != (!login && pane == Pane.FRIENDS && friendTab == 3)
+				|| msgSearchField.visible != (!login && pane == Pane.SEARCH && !searchOpen)
+				|| emojiField.visible != (!login && emojiPicker && (reactTarget != null || (chatShown() && open != null))))
 			updateFocus();
 		if (!login) {
 			// The message box follows the chat's width (the member list can take the right side).
@@ -380,7 +407,12 @@ public final class DiscordScreen extends Screen {
 				input.setPlaceholder(Text.literal(canSend ? "Message" : "You can't send messages here"));
 			}
 			updateSuggestions();
+			updateEmojiSuggestions();
 			input.setY(inputY() + 7);
+			String typed = input.getText();
+			if (open != null && chatShown() && editing == null && !typed.isEmpty() && !typed.equals(lastTypedText) && canSendHere())
+				discord.typing(open);
+			lastTypedText = typed;
 		}
 		if (login)
 			renderLogin(ctx, mouseX, mouseY);
@@ -396,6 +428,10 @@ public final class DiscordScreen extends Screen {
 				renderMessageMenu(ctx, mouseX, mouseY);
 			if (guildMenu != null)
 				renderGuildMenu(ctx, mouseX, mouseY);
+			if (convMenu)
+				renderConvMenu(ctx, mouseX, mouseY);
+			if (reactPopup != null)
+				renderReactors(ctx);
 			if (profileUser != null)
 				renderProfile(ctx, mouseX, mouseY);
 		}
@@ -483,12 +519,27 @@ public final class DiscordScreen extends Screen {
 			updateFocus();
 		});
 
-		// Chat header
+		// Chat header (the "_" on the far right hides the window; you stay connected)
 		ctx.fill(sx1 + 1, y0 + HEAD - 1, x1 - 1, y0 + HEAD, DIVIDER);
+		{
+			int mx0 = x1 - 18;
+			boolean over = mouseX >= mx0 && mouseX < mx0 + 12 && mouseY >= y0 + 4 && mouseY < y0 + 15;
+			Glass.panel(ctx, mx0, y0 + 4, mx0 + 12, y0 + 15, over ? 0x40FFFFFF : 0x18FFFFFF);
+			ctx.fill(mx0 + 3, y0 + 11, mx0 + 9, y0 + 12, WHITE);
+			buttons.add(new Btn(mx0, y0 + 4, mx0 + 12, y0 + 15, this::close));
+			if (over) {
+				railTip = "Minimize (stays connected, U opens it again)";
+				railTipY = -1000;
+				ctx.drawText(textRenderer, "Minimize - stays connected", mx0 - 6 - textRenderer.getWidth("Minimize - stays connected"), y0 + 6, MUTED, false);
+			}
+		}
+		int hx1 = x1 - 22; // right edge for header buttons
 		switch (pane) {
 			case MENTIONS -> {
 				ctx.drawText(textRenderer, "@ Mentions", sx1 + 8, y0 + 6, WHITE, false);
-				smallButton(ctx, x1 - 6 - textRenderer.getWidth("Refresh") - 6, y0 + 4, "Refresh", mouseX, mouseY, discord::loadMentions);
+				int rb = hx1 - textRenderer.getWidth("Refresh") - 6;
+				smallButton(ctx, rb, y0 + 4, "Refresh", mouseX, mouseY, discord::loadMentions);
+				smallButton(ctx, rb - 4 - textRenderer.getWidth("Read all pings") - 6, y0 + 4, "Read all pings", mouseX, mouseY, discord::readAllPings);
 				renderMentions(ctx, mouseX, mouseY, sx1, y0 + HEAD, x1, y1);
 				renderResizeGrip(ctx);
 				return;
@@ -504,6 +555,16 @@ public final class DiscordScreen extends Screen {
 				renderResizeGrip(ctx);
 				return;
 			}
+			case SEARCH -> {
+				renderSearchPane(ctx, mouseX, mouseY, sx1, y0, x1, y1);
+				renderResizeGrip(ctx);
+				return;
+			}
+			case PINS -> {
+				renderPinsPane(ctx, mouseX, mouseY, sx1, y0, x1, y1);
+				renderResizeGrip(ctx);
+				return;
+			}
 			default -> {
 			}
 		}
@@ -514,10 +575,25 @@ public final class DiscordScreen extends Screen {
 			renderResizeGrip(ctx);
 			return;
 		}
-		int titleMax = x1 - sx1 - 12;
+		// "..." chat menu: search, pins, mute, mark read
+		int cmx = hx1 - 18;
+		{
+			boolean over = mouseX >= cmx && mouseX < cmx + 16 && mouseY >= y0 + 4 && mouseY < y0 + 15;
+			Glass.panel(ctx, cmx, y0 + 4, cmx + 16, y0 + 15, over || convMenu ? 0x40FFFFFF : 0x20FFFFFF);
+			center(ctx, "...", cmx + 8, y0 + 5, WHITE);
+			int menuX = cmx + 16, menuY = y0 + 15;
+			buttons.add(new Btn(cmx, y0 + 4, cmx + 16, y0 + 15, () -> {
+				convMenu = !convMenu;
+				convMenuX = menuX;
+				convMenuY = menuY;
+			}));
+		}
+		if (open.muted)
+			ctx.drawText(textRenderer, "muted", cmx - 4 - textRenderer.getWidth("muted"), y0 + 6, 0xFF6D6F78, false);
+		int titleMax = cmx - (open.muted ? textRenderer.getWidth("muted") + 8 : 0) - sx1 - 12;
 		if (open.isGroup() || open.isGuild()) {
 			String label = "Members";
-			int bw = textRenderer.getWidth(label) + 6, bx = x1 - 6 - bw;
+			int bw = textRenderer.getWidth(label) + 6, bx = cmx - (open.muted ? textRenderer.getWidth("muted") + 8 : 0) - 4 - bw;
 			smallButton(ctx, bx, y0 + 4, label, mouseX, mouseY, this::toggleMembers);
 			if (membersOpen)
 				outline(ctx, bx, y0 + 4, bx + bw, y0 + 15, BLURPLE);
@@ -546,6 +622,7 @@ public final class DiscordScreen extends Screen {
 		if (shotPicker)
 			renderShotPicker(ctx, mouseX, mouseY, sx1);
 		renderSuggestions(ctx, mouseX, mouseY, sx1);
+		renderEmojiSuggestions(ctx, mouseX, mouseY, sx1);
 		renderResizeGrip(ctx);
 	}
 
@@ -558,7 +635,7 @@ public final class DiscordScreen extends Screen {
 		long handle = client.getWindow().getHandle();
 		Config cfg = Config.get();
 		if (GLFW.glfwGetMouseButton(handle, GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS) {
-			if (drag == Drag.SLIDER && cfg.sound)
+			if (drag == Drag.SLIDER && sliderChime && cfg.sound)
 				Chime.preview(); // hear the new volume
 			if (drag != Drag.SCROLL)
 				cfg.save();
@@ -655,6 +732,7 @@ public final class DiscordScreen extends Screen {
 	// Volume slider drag
 	private int sliderX0, sliderW;
 	private java.util.function.DoubleConsumer sliderSet;
+	private boolean sliderChime;
 
 	private void renderSettingsPage(DrawContext ctx, int mx, int my, int x0, int top, int x1, int bottom) {
 		Config cfg = Config.get();
@@ -701,6 +779,32 @@ public final class DiscordScreen extends Screen {
 				});
 				sliderRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Volume", cfg.soundVolume, v -> cfg.soundVolume = (float) Math.max(0.05, v));
 				endCard(ctx, cx0, cx1, c, y);
+				ctx.drawText(textRenderer, "WHICH CHATS POP UP", cx0, y[0], 0xFF80848E, false);
+				y[0] += 10;
+				int c2 = beginCard(y);
+				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Direct messages", "Every new DM", cfg.notifyDMs, () -> cfg.notifyDMs = !cfg.notifyDMs);
+				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Group chats", "New messages in your group chats", cfg.notifyGroups, () -> cfg.notifyGroups = !cfg.notifyGroups);
+				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Group chats: only when mentioned", "Quiet groups unless someone @s you",
+						cfg.groupMentionsOnly, () -> cfg.groupMentionsOnly = !cfg.groupMentionsOnly);
+				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Server mentions", "When someone mentions you in a server", cfg.notifyServers,
+						() -> cfg.notifyServers = !cfg.notifyServers);
+				ctx.drawText(textRenderer, textRenderer.trimToWidth("Mute a single chat or channel from its ... menu.", cx1 - cx0 - 20), cx0 + 10, y[0], 0xFF6D6F78, false);
+				y[0] += 12;
+				endCard(ctx, cx0, cx1, c2, y);
+				ctx.drawText(textRenderer, "POP-UP POSITION", cx0, y[0], 0xFF80848E, false);
+				y[0] += 10;
+				int c3 = beginCard(y);
+				rowLabel(ctx, cx0, cx1, y, "Corner", "Where pop-ups appear while you play");
+				segmented(ctx, mx, my, cx0 + 10, y[0], new String[]{"Top right", "Top left", "Bottom right", "Bottom left"}, Math.floorMod(cfg.hudCorner, 4), i -> {
+					cfg.hudCorner = i;
+					cfg.save();
+				});
+				y[0] += 20;
+				sliderRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Stay on screen: " + cfg.hudSeconds + " s", (cfg.hudSeconds - 2) / 13.0,
+						v -> cfg.hudSeconds = 2 + (int) Math.round(v * 13));
+				pillButton(ctx, mx, my, cx0 + 10, y[0], "Test pop-up", BLURPLE, Notify::test);
+				y[0] += 20;
+				endCard(ctx, cx0, cx1, c3, y);
 			}
 			case 1 -> {
 				int c = beginCard(y);
@@ -728,6 +832,8 @@ public final class DiscordScreen extends Screen {
 				});
 				y[0] += 20;
 				divider(ctx, cx0, cx1, y);
+				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Compact chat", "No pictures next to names, more messages fit", cfg.compactChat,
+						() -> cfg.compactChat = !cfg.compactChat);
 				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Blur behind the window", "Turn off on a weak PC (saves GPU)", cfg.blur, () -> cfg.blur = !cfg.blur);
 				switchRow(ctx, mx, my, cx0, cx1, y, top, bottom, "Discord button in menus", "On the title screen and pause menu", cfg.menuButton,
 						() -> cfg.menuButton = !cfg.menuButton);
@@ -874,6 +980,7 @@ public final class DiscordScreen extends Screen {
 			buttons.add(new Btn(tx0 - 4, ty - 6, tx1 + 4, ty + 9, () -> {
 				sliderX0 = tx0;
 				sliderW = Math.max(1, tx1 - tx0);
+				sliderChime = label.equals("Volume");
 				sliderSet = v -> {
 					set.accept(v);
 					Config.get().save();
@@ -1517,8 +1624,23 @@ public final class DiscordScreen extends Screen {
 	// ---------------------------------------------------------------- navigation
 
 	private void openChat(DChannel c) {
-		if (c != open)
+		openChat(c, true);
+	}
+
+	/** @param load load the newest messages if they aren't yet (false when jumping to an older message). */
+	private void openChat(DChannel c, boolean load) {
+		if (c != open) {
 			cancelEditReply();
+			if (open != null) // keep what you were typing for when you come back
+				DRAFTS.put(open.id, input.getText());
+			input.setText(DRAFTS.getOrDefault(c.id, ""));
+			chosenMentions.clear();
+			// Where the red "NEW" line goes: after the last message you had read.
+			newSinceId = c.hasUnread() ? c.lastReadId : null;
+			newSinceChannel = c.id;
+			convMenu = false;
+			reactPopup = null;
+		}
 		open = c;
 		pane = Pane.CHAT;
 		profileUser = null;
@@ -1536,6 +1658,8 @@ public final class DiscordScreen extends Screen {
 			g.lastChannelId = c.id;
 			if (membersOpen)
 				askMemberList(g, c);
+			else
+				discord.watchChannel(g, c); // so "... is typing" works here
 		} else {
 			guild = null;
 			navLastDmId = c.id;
@@ -1546,7 +1670,7 @@ public final class DiscordScreen extends Screen {
 			c.historyLoaded = false;
 			c.historyError = null;
 		}
-		if (!c.historyLoaded)
+		if (!c.historyLoaded && load)
 			discord.loadHistory(c, false);
 		discord.markRead(c);
 		updateFocus();
@@ -1655,7 +1779,8 @@ public final class DiscordScreen extends Screen {
 
 	private void renderMessages(DrawContext ctx, int mouseX, int mouseY, int x0, int top, int x1, int bottom) {
 		DChannel c = open;
-		int textX = x0 + 30, textW = x1 - textX - 10;
+		boolean compact = Config.get().compactChat;
+		int textX = x0 + (compact ? 10 : 30), textW = x1 - textX - 10;
 		if (!c.historyLoaded) {
 			center(ctx, "Loading messages...", (x0 + x1) / 2, (top + bottom) / 2, MUTED);
 			return;
@@ -1665,70 +1790,152 @@ public final class DiscordScreen extends Screen {
 			return;
 		}
 		DGuild g = guildOf(c);
-		// Heights, newest at the bottom.
+		// "You're viewing older messages" bar at the bottom after a jump.
+		if (c.detached) {
+			int by = bottom - 14;
+			Glass.panel(ctx, x0 + 6, by, x1 - 10, bottom - 1, 0xC0000000 | (BLURPLE & 0xFFFFFF));
+			ctx.drawText(textRenderer, "You're viewing older messages", x0 + 12, by + 3, WHITE, false);
+			String jp = "Jump to present";
+			int jx = x1 - 14 - textRenderer.getWidth(jp) - 6;
+			smallButton(ctx, jx, by + 1, jp, mouseX, mouseY, () -> {
+				chatScroll = 0;
+				discord.loadHistory(c, false);
+			});
+			bottom = by - 2;
+		}
+		// Heights, newest at the bottom. Extra rows: date lines, the red "NEW" line, reactions.
 		List<DMessage> msgs = c.messages;
-		int[] heights = new int[msgs.size()];
-		boolean[] header = new boolean[msgs.size()];
+		int n = msgs.size();
+		int[] heights = new int[n];
+		boolean[] header = new boolean[n], dateLine = new boolean[n], newLine = new boolean[n];
+		int newAt = -1;
+		if (newSinceId != null && c.id.equals(newSinceChannel)) {
+			long since = Json.snowflake(newSinceId);
+			for (int i = 0; i < n; i++) {
+				DMessage m = msgs.get(i);
+				if (m.id != null && Json.snowflake(m.id) > since && !mine(m)) {
+					newAt = i;
+					break;
+				}
+			}
+		}
 		int total = 6;
-		for (int i = 0; i < msgs.size(); i++) {
+		for (int i = 0; i < n; i++) {
 			DMessage m = msgs.get(i);
-			header[i] = i == 0 || startsGroup(msgs.get(i - 1), m);
-			heights[i] = layout(m, textW).height() + (header[i] ? LINE + 6 + (m.replyText != null ? LINE : 0) : 1);
-			total += heights[i];
+			dateLine[i] = m.time != null && (i == 0 || msgs.get(i - 1).time == null
+					|| !day(msgs.get(i - 1)).equals(day(m)));
+			newLine[i] = i == newAt;
+			header[i] = i == 0 || dateLine[i] || newLine[i] || startsGroup(msgs.get(i - 1), m);
+			int h = layout(m, textW).height();
+			if (header[i])
+				h += (compact ? LINE + 2 : LINE + 6) + (m.replyText != null ? LINE : 0);
+			else
+				h += 1;
+			if (dateLine[i])
+				h += 16;
+			if (newLine[i] && !dateLine[i])
+				h += 8;
+			heights[i] = h;
+			total += h;
 		}
 		chatContentHeight = total;
 		int view = bottom - top;
+		// Jump target: put it in the middle.
+		if (scrollTarget != null) {
+			for (int i = 0; i < n; i++)
+				if (scrollTarget.equals(msgs.get(i).id)) {
+					int below = 4;
+					for (int k = i + 1; k < n; k++)
+						below += heights[k];
+					chatScroll = below + heights[i] / 2.0 - view / 2.0;
+					break;
+				}
+			scrollTarget = null;
+		}
 		chatScroll = Math.max(0, Math.min(chatScroll, Math.max(0, total - view)));
 		// Near the top: load older messages.
-		if (total - view - chatScroll < 30 && !c.noMoreHistory && !c.loadingHistory && msgs.size() >= 50)
+		if (total - view - chatScroll < 30 && !c.noMoreHistory && !c.loadingHistory && n >= 50)
 			discord.loadHistory(c, true);
 
 		ctx.enableScissor(x0, top, x1, bottom);
 		int y = bottom - 4 + (int) chatScroll;
 		int scale = RemoteImages.guiScale();
-		for (int i = msgs.size() - 1; i >= 0; i--) {
+		boolean flash = highlightId != null && System.currentTimeMillis() < highlightUntil;
+		for (int i = n - 1; i >= 0; i--) {
 			y -= heights[i];
 			if (y > bottom || y + heights[i] < top)
 				continue;
 			DMessage m = msgs.get(i);
 			int ty = y;
+			if (dateLine[i]) { // ---- 7 December 2026 ----
+				String d = DATE_LINE.format(m.time.atZoneSameInstant(ZoneId.systemDefault()));
+				int dw = textRenderer.getWidth(d), cx = (x0 + x1) / 2;
+				int lineColor = newLine[i] ? RED : DIVIDER;
+				ctx.fill(x0 + 10, ty + 8, cx - dw / 2 - 6, ty + 9, lineColor);
+				ctx.fill(cx + dw / 2 + 6, ty + 8, x1 - 30, ty + 9, lineColor);
+				ctx.drawText(textRenderer, d, cx - dw / 2, ty + 4, 0xFF80848E, false);
+				if (newLine[i])
+					newTag(ctx, x1 - 30, ty + 4);
+				ty += 16;
+			} else if (newLine[i]) { // red line before the first unread message
+				ctx.fill(x0 + 10, ty + 4, x1 - 30, ty + 5, RED);
+				newTag(ctx, x1 - 30, ty);
+				ty += 8;
+			}
+			int rowTop = ty, rowH = heights[i] - (ty - y);
 			// Hover: highlight + "..." button; right click anywhere on it opens the same menu.
-			boolean rowOver = mouseX >= x0 && mouseX < x1 - 8 && mouseY >= y && mouseY < y + heights[i] && mouseY >= top && mouseY < bottom;
+			boolean rowOver = mouseX >= x0 && mouseX < x1 - 8 && mouseY >= rowTop && mouseY < rowTop + rowH && mouseY >= top && mouseY < bottom;
 			boolean menuHere = messageMenu != null && messageMenu.m() == m;
+			if (flash && m.id != null && m.id.equals(highlightId))
+				ctx.fill(x0 + 2, rowTop, x1 - 8, rowTop + rowH, 0x40000000 | (YELLOW & 0xFFFFFF));
 			if ((rowOver || menuHere || m == editing || m == replyingTo) && !m.pending) {
-				ctx.fill(x0 + 2, y, x1 - 8, y + heights[i], m == editing || m == replyingTo ? 0x28000000 | (BLURPLE & 0xFFFFFF) : 0x10FFFFFF);
-				int fy = y, fh = heights[i], mx1 = mouseX, my1 = mouseY;
-				buttons.add(new Btn(x0 + 2, Math.max(fy, top), x1 - 8, Math.min(fy + fh, bottom), null, () -> openMenu(m, c, mx1, my1)));
+				ctx.fill(x0 + 2, rowTop, x1 - 8, rowTop + rowH, m == editing || m == replyingTo ? 0x28000000 | (BLURPLE & 0xFFFFFF) : 0x10FFFFFF);
+				int mx1 = mouseX, my1 = mouseY;
+				buttons.add(new Btn(x0 + 2, Math.max(rowTop, top), x1 - 8, Math.min(rowTop + rowH, bottom), null, () -> openMenu(m, c, mx1, my1)));
 				if (rowOver) {
-					int bx = x1 - 24, by = Math.max(top + 1, y + 1);
+					int bx = x1 - 24, by = Math.max(top + 1, rowTop + 1);
 					boolean bo = mouseX >= bx && mouseX < bx + 14 && mouseY >= by && mouseY < by + 10;
 					Glass.panel(ctx, bx, by, bx + 14, by + 10, bo ? 0x60FFFFFF : 0x30FFFFFF);
 					center(ctx, "...", bx + 7, by + 1, WHITE);
 					buttons.add(new Btn(bx, by, bx + 14, by + 10, () -> openMenu(m, c, bx, by + 10)));
+					// Time on the left of follow-up messages (like Discord).
+					if (!header[i] && !compact && m.time != null)
+						ctx.drawText(textRenderer, HM.format(m.time.atZoneSameInstant(ZoneId.systemDefault())), x0 + 3, rowTop + 1, 0xFF6D6F78, false);
 				}
 			}
-			if (header[i] && m.replyText != null) { // "| @name: their message"
+			if (header[i] && m.replyText != null) { // "| @name their message" - click to jump to it
 				ty += 4;
-				ctx.fill(x0 + 15, ty + 4, x0 + 16, ty + 10, 0xFF4E5058);
-				ctx.fill(x0 + 15, ty + 4, textX - 4, ty + 5, 0xFF4E5058);
+				int lx = compact ? textX - 6 : x0 + 15;
+				ctx.fill(lx, ty + 4, lx + 1, ty + 10, 0xFF4E5058);
+				ctx.fill(lx, ty + 4, textX - 4, ty + 5, 0xFF4E5058);
 				String who = m.replyAuthor == null ? "" : "@" + (g != null ? g.nameOf(m.replyAuthor) : m.replyAuthor.name()) + " ";
-				ctx.drawText(textRenderer, who, textX, ty, 0xFFB5BAC1, false);
 				int rx = textX + textRenderer.getWidth(who);
-				ctx.drawText(textRenderer, textRenderer.trimToWidth(m.replyText, Math.max(10, x1 - 30 - rx)), rx, ty, 0xFF80848E, false);
+				String preview = textRenderer.trimToWidth(m.replyText, Math.max(10, x1 - 30 - rx));
+				boolean replyOver = m.replyId != null && mouseX >= textX && mouseX < rx + textRenderer.getWidth(preview)
+						&& mouseY >= ty - 1 && mouseY < ty + 9 && mouseY >= top && mouseY < bottom;
+				ctx.drawText(textRenderer, who, textX, ty, replyOver ? WHITE : 0xFFB5BAC1, false);
+				ctx.drawText(textRenderer, preview, rx, ty, replyOver ? TEXT : 0xFF80848E, false);
+				if (replyOver) {
+					String rid = m.replyId;
+					buttons.add(new Btn(textX, ty - 1, rx + textRenderer.getWidth(preview), ty + 9, () -> jumpToMessage(c, rid)));
+				}
 				ty += LINE - 4;
 			}
 			if (header[i]) {
-				ty += 5;
-				drawAvatar(ctx, m.author == null ? null : m.author.avatarUrl(), x0 + 8, ty, 16, scale, 0xFF4E5058);
+				ty += compact ? 2 : 5;
+				if (!compact)
+					drawAvatar(ctx, m.author == null ? null : m.author.avatarUrl(), x0 + 8, ty, 16, scale, 0xFF4E5058);
 				String name = g != null ? g.nameOf(m.author) : m.author == null ? "Unknown" : m.author.name();
 				int nameColor = g != null && g.colorOf(m.author) != 0 ? g.colorOf(m.author) : WHITE;
 				ctx.drawText(textRenderer, name, textX, ty, nameColor, false);
 				ctx.drawText(textRenderer, time(m), textX + textRenderer.getWidth(name) + 6, ty, 0xFF80848E, false);
+				if (m.pinned)
+					ctx.drawText(textRenderer, "📌", textX + textRenderer.getWidth(name) + 10 + textRenderer.getWidth(time(m)), ty, MUTED, false);
 				// Avatar and name open their profile.
 				if (m.author != null && mouseY >= top && mouseY < bottom) {
 					DUser who = m.author;
 					int px = mouseX, py = mouseY, nx1 = textX + textRenderer.getWidth(name);
-					if (mouseX >= x0 + 8 && mouseX < x0 + 24 && mouseY >= ty && mouseY < ty + 16)
+					if (!compact && mouseX >= x0 + 8 && mouseX < x0 + 24 && mouseY >= ty && mouseY < ty + 16)
 						buttons.add(new Btn(x0 + 8, ty, x0 + 24, ty + 16, () -> showProfile(who, g, px, py)));
 					else if (mouseX >= textX && mouseX < nx1 && mouseY >= ty - 1 && mouseY < ty + 9)
 						buttons.add(new Btn(textX, ty - 1, nx1, ty + 9, () -> showProfile(who, g, px, py)));
@@ -1745,6 +1952,48 @@ public final class DiscordScreen extends Screen {
 		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, chatRef, true);
 	}
 
+	private void newTag(DrawContext ctx, int x1, int y) {
+		int w = textRenderer.getWidth("NEW") + 4;
+		Glass.panel(ctx, x1 - w, y, x1, y + 9, RED);
+		ctx.drawText(textRenderer, "NEW", x1 - w + 2, y + 1, WHITE, false);
+	}
+
+	private static final DateTimeFormatter DATE_LINE = DateTimeFormatter.ofPattern("d MMMM yyyy", Locale.ENGLISH);
+
+	private static LocalDate day(DMessage m) {
+		return m.time.atZoneSameInstant(ZoneId.systemDefault()).toLocalDate();
+	}
+
+	// Jumping to a message (reply previews, search, pins)
+	private String scrollTarget, highlightId;
+	private long highlightUntil;
+	/** "NEW" line: messages after this id were unread when you opened the chat. */
+	private String newSinceId, newSinceChannel;
+
+	/** Scrolls to a message, loading the part of the chat around it if needed, and flashes it. */
+	private void jumpToMessage(DChannel c, String id) {
+		if (c == null || id == null)
+			return;
+		if (c != open || !chatShown())
+			openChat(c, false);
+		highlightId = id;
+		highlightUntil = System.currentTimeMillis() + 2500;
+		if (c.historyLoaded && c.byId(id) != null) {
+			scrollTarget = id;
+			return;
+		}
+		discord.loadAround(c, id, ok -> {
+			if (ok) {
+				scrollTarget = id;
+				highlightUntil = System.currentTimeMillis() + 2500;
+			} else {
+				actionError = "Couldn't load that message";
+				if (!c.historyLoaded)
+					discord.loadHistory(c, false);
+			}
+		});
+	}
+
 	private final ScrollRef chatRef = new ScrollRef() {
 		public double get() {
 			return chatScroll;
@@ -1755,7 +2004,7 @@ public final class DiscordScreen extends Screen {
 		}
 	};
 
-	/** Text (with emojis), pictures and files of a message, starting at (textX, ty). */
+	/** Text (with emojis and links), pictures, files, link previews and reactions of a message, from (textX, ty). */
 	private void drawBody(DrawContext ctx, DMessage m, Layout l, int textX, int ty, int textW, int color, int mouseX, int mouseY, int top, int bottom) {
 		int scale = RemoteImages.guiScale();
 		for (List<Seg> line : l.lines()) {
@@ -1766,6 +2015,15 @@ public final class DiscordScreen extends Screen {
 						ctx.drawTexture(RenderPipelines.GUI_TEXTURED, e.id(), textX + s.x(), ty - 1, 0f, 0f, EMOJI, EMOJI, e.width(), e.height(), e.width(), e.height());
 					else
 						ctx.drawText(textRenderer, "□", textX + s.x(), ty, MUTED, false);
+				} else if (s.url() != null) { // clickable link
+					int lx = textX + s.x(), lw = textRenderer.getWidth(s.text().stripTrailing());
+					boolean over = mouseX >= lx && mouseX < lx + lw && mouseY >= ty - 1 && mouseY < ty + 9 && mouseY >= top && mouseY < bottom;
+					ctx.drawText(textRenderer, s.text(), lx, ty, LINK, false);
+					if (over) {
+						ctx.fill(lx, ty + 8, lx + lw, ty + 9, LINK);
+						String url = s.url();
+						buttons.add(new Btn(lx, ty - 1, lx + lw, ty + 9, () -> openLink(url)));
+					}
 				} else {
 					ctx.drawText(textRenderer, s.text(), textX + s.x(), ty, color, false);
 				}
@@ -1791,8 +2049,151 @@ public final class DiscordScreen extends Screen {
 				buttons.add(new Btn(fx, fy, fx + fw, fy + fh, () -> viewingImage = img));
 			ty += size[1] + 2;
 		}
+		// Files: name, type and size; click to save to Downloads.
 		for (DMessage.File f : m.files) {
-			ctx.drawText(textRenderer, textRenderer.trimToWidth("📎 " + f.filename(), textW), textX, ty, 0xFF00A8FC, false);
+			String label = "📎 " + f.filename() + "  " + fileInfo(f);
+			String shown = textRenderer.trimToWidth(label, textW);
+			int fw = textRenderer.getWidth(shown);
+			boolean over = mouseX >= textX && mouseX < textX + fw && mouseY >= ty - 1 && mouseY < ty + 9 && mouseY >= top && mouseY < bottom;
+			ctx.drawText(textRenderer, shown, textX, ty, LINK, false);
+			if (over) {
+				ctx.fill(textX, ty + 8, textX + fw, ty + 9, LINK);
+				buttons.add(new Btn(textX, ty - 1, textX + fw, ty + 9, () -> downloadFile(f)));
+			}
+			ty += LINE;
+		}
+		// Link previews: provider, title (clickable), short description, with a bar on the left.
+		if (!l.embedLines().isEmpty()) {
+			ty += 2;
+			int ey0 = ty;
+			for (EmbedLine el : l.embedLines()) {
+				if (el.url() != null) {
+					int lw = textRenderer.getWidth(el.text());
+					boolean over = mouseX >= textX + 6 && mouseX < textX + 6 + lw && mouseY >= ty - 1 && mouseY < ty + 9 && mouseY >= top && mouseY < bottom;
+					ctx.drawText(textRenderer, el.text(), textX + 6, ty, LINK, false);
+					if (over) {
+						ctx.fill(textX + 6, ty + 8, textX + 6 + lw, ty + 9, LINK);
+						String url = el.url();
+						buttons.add(new Btn(textX + 6, ty - 1, textX + 6 + lw, ty + 9, () -> openLink(url)));
+					}
+				} else {
+					ctx.drawText(textRenderer, el.text(), textX + 6, ty, el.color(), false);
+				}
+				ty += LINE;
+			}
+			ctx.fill(textX, ey0 - 1, textX + 2, ty - 1, 0xFF4E5058);
+			ty += 2;
+		}
+		// Reactions: click to add / remove yours, right click to see who reacted.
+		if (!m.reactions.isEmpty() && m.id != null) {
+			ty += 2;
+			int rx = textX;
+			DChannel c = store.find(m.channelId);
+			for (DMessage.Reaction r : new ArrayList<>(m.reactions)) {
+				String count = String.valueOf(r.count);
+				int w = 4 + EMOJI + 3 + textRenderer.getWidth(count) + 4;
+				if (rx + w > textX + textW && rx > textX) {
+					rx = textX;
+					ty += 14;
+				}
+				boolean over = mouseX >= rx && mouseX < rx + w && mouseY >= ty && mouseY < ty + 12 && mouseY >= top && mouseY < bottom;
+				Glass.panel(ctx, rx, ty, rx + w, ty + 12, r.me ? 0x50000000 | (BLURPLE & 0xFFFFFF) : over ? 0x30FFFFFF : 0x20FFFFFF);
+				if (r.me)
+					Glass.edge(ctx, rx, ty, rx + w, ty + 12, BLURPLE);
+				String url = r.id != null ? "https://cdn.discordapp.com/emojis/" + r.id + ".png?size=48" : Emojis.twemojiUrl(r.name);
+				RemoteImages.Loaded e = RemoteImages.get(url, EMOJI * scale, EMOJI * scale);
+				if (e != null)
+					ctx.drawTexture(RenderPipelines.GUI_TEXTURED, e.id(), rx + 4, ty + 2, 0f, 0f, EMOJI, EMOJI, e.width(), e.height(), e.width(), e.height());
+				ctx.drawText(textRenderer, count, rx + 4 + EMOJI + 3, ty + 2, r.me ? WHITE : TEXT, false);
+				if (over && c != null) {
+					int px = mouseX, py = mouseY;
+					buttons.add(new Btn(rx, ty, rx + w, ty + 12, () -> discord.react(c, m, r.name, r.id, !r.me, err -> actionError = err),
+							() -> showReactors(c, m, r, px, py)));
+				}
+				rx += w + 3;
+			}
+		}
+	}
+
+	private static final int LINK = 0xFF00A8FC;
+
+	private static String fileInfo(DMessage.File f) {
+		String type = f.type() != null ? f.type().replaceAll(";.*$", "") : f.filename().contains(".") ? f.filename().substring(f.filename().lastIndexOf('.') + 1).toUpperCase(Locale.ROOT) : "file";
+		long s = f.size();
+		String size = s >= 1024 * 1024 ? String.format(Locale.ROOT, "%.1f MB", s / 1048576.0) : s >= 1024 ? (s / 1024) + " KB" : s + " B";
+		return "(" + type + ", " + size + ")";
+	}
+
+	/** Opens a link in your browser after Minecraft's own "Are you sure?" screen. */
+	private void openLink(String url) {
+		if (url == null || !(url.startsWith("https://") || url.startsWith("http://")))
+			return;
+		Screen self = this;
+		client.setScreen(new net.minecraft.client.gui.screen.ConfirmLinkScreen(yes -> {
+			if (yes)
+				net.minecraft.util.Util.getOperatingSystem().open(url);
+			client.setScreen(self);
+		}, url, true));
+	}
+
+	/** Saves an attached file to your Downloads folder. */
+	private void downloadFile(DMessage.File f) {
+		actionError = "Downloading " + f.filename() + "...";
+		discord.download(f.url()).whenComplete((bytes, err) -> {
+			java.nio.file.Path p = bytes == null ? null : dev.adyzs0.igdiscord.util.FileTools.save(bytes, f.filename());
+			MinecraftClient.getInstance().execute(() -> actionError = p == null ? "Couldn't download " + f.filename()
+					: "Saved " + p.getFileName() + " to " + p.getParent().getFileName());
+		});
+	}
+
+	// Who reacted (right click a reaction)
+	private record ReactPopup(DMessage m, DMessage.Reaction r, int x, int y) {
+	}
+
+	private ReactPopup reactPopup;
+	private List<DUser> reactors;
+
+	private void showReactors(DChannel c, DMessage m, DMessage.Reaction r, int x, int y) {
+		reactPopup = new ReactPopup(m, r, x, y);
+		reactors = null;
+		discord.reactionUsers(c, m, r, list -> {
+			if (reactPopup != null && reactPopup.r() == r)
+				reactors = list;
+		});
+	}
+
+	private void renderReactors(DrawContext ctx) {
+		ReactPopup rp = reactPopup;
+		List<String> names = new ArrayList<>();
+		if (reactors == null)
+			names.add("Loading...");
+		else if (reactors.isEmpty())
+			names.add("Nobody (or couldn't load)");
+		else
+			for (DUser u : reactors)
+				names.add(u.name());
+		if (reactors != null && rp.r().count > reactors.size())
+			names.add("and " + (rp.r().count - reactors.size()) + " more");
+		int w = 40;
+		for (String s : names)
+			w = Math.max(w, textRenderer.getWidth(s) + 16);
+		w = Math.min(w, 180);
+		int h = 18 + names.size() * LINE + 4;
+		int x = Math.max(4, Math.min(rp.x(), width - w - 4)), y = Math.max(4, Math.min(rp.y() - h - 4, height - h - 4));
+		buttons.add(new Btn(0, 0, width, height, () -> reactPopup = null));
+		buttons.add(new Btn(x, y, x + w, y + h, () -> {
+		}));
+		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
+		DMessage.Reaction r = rp.r();
+		String url = r.id != null ? "https://cdn.discordapp.com/emojis/" + r.id + ".png?size=48" : Emojis.twemojiUrl(r.name);
+		RemoteImages.Loaded e = RemoteImages.get(url, EMOJI * RemoteImages.guiScale(), EMOJI * RemoteImages.guiScale());
+		if (e != null)
+			ctx.drawTexture(RenderPipelines.GUI_TEXTURED, e.id(), x + 6, y + 4, 0f, 0f, EMOJI, EMOJI, e.width(), e.height(), e.width(), e.height());
+		ctx.drawText(textRenderer, "Reacted (" + r.count + ")", x + 18, y + 5, WHITE, false);
+		int ty = y + 18;
+		for (String s : names) {
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(s, w - 12), x + 6, ty, TEXT, false);
 			ty += LINE;
 		}
 	}
@@ -1813,7 +2214,10 @@ public final class DiscordScreen extends Screen {
 		if (m.time == null)
 			return "";
 		ZonedDateTime t = m.time.atZoneSameInstant(ZoneId.systemDefault());
-		return (t.toLocalDate().equals(LocalDate.now()) ? HM : DMHM).format(t) + (m.edited ? " (edited)" : "");
+		LocalDate d = t.toLocalDate(), today = LocalDate.now();
+		String when = d.equals(today) ? "Today at " + HM.format(t) : d.equals(today.minusDays(1)) ? "Yesterday at " + HM.format(t)
+				: DMHM.format(t);
+		return when + (m.edited ? " (edited)" : "");
 	}
 
 	/** Media proxy link for a picture at a given size (smaller download). */
@@ -1863,8 +2267,12 @@ public final class DiscordScreen extends Screen {
 
 	private Layout layout(DMessage m, int width) {
 		String content = displayText(m);
+		StringBuilder ek = new StringBuilder().append(m.images.size()).append('|').append(m.files.size()).append('|').append(m.embeds.size());
+		for (DMessage.Reaction r : m.reactions)
+			ek.append('|').append(r.key()).append(r.count);
+		String extrasKey = ek.toString();
 		Layout cached = layouts.get(m);
-		if (cached != null && cached.width() == width && cached.content().equals(content) && cached.imageSizes().size() == m.images.size())
+		if (cached != null && cached.width() == width && cached.content().equals(content) && cached.extrasKey().equals(extrasKey))
 			return cached;
 		List<List<Seg>> lines = new ArrayList<>();
 		if (!content.isEmpty())
@@ -1881,7 +2289,39 @@ public final class DiscordScreen extends Screen {
 			height += size[1] + 4;
 		}
 		height += m.files.size() * LINE;
-		Layout l = new Layout(width, content, lines, sizes, Math.max(LINE, height));
+		List<EmbedLine> embedLines = new ArrayList<>();
+		for (DMessage.Embed e : m.embeds) {
+			if (e.provider() != null)
+				embedLines.add(new EmbedLine(textRenderer.trimToWidth(e.provider(), width - 8), 0xFF80848E, null));
+			if (e.title() != null)
+				embedLines.add(new EmbedLine(textRenderer.trimToWidth(e.title(), width - 8), e.url() != null ? LINK : WHITE, e.url()));
+			if (e.description() != null) {
+				List<OrderedText> desc = textRenderer.wrapLines(Text.literal(e.description().replace('\n', ' ')), width - 8);
+				for (int i = 0; i < Math.min(3, desc.size()); i++) {
+					StringBuilder sb = new StringBuilder();
+					desc.get(i).accept((idx, style, cp) -> {
+						sb.appendCodePoint(cp);
+						return true;
+					});
+					embedLines.add(new EmbedLine(sb.toString(), TEXT, null));
+				}
+			}
+		}
+		if (!embedLines.isEmpty())
+			height += embedLines.size() * LINE + 4;
+		if (!m.reactions.isEmpty()) { // rows of reaction chips
+			int rx = 0, rows = 1;
+			for (DMessage.Reaction r : m.reactions) {
+				int w = 4 + EMOJI + 3 + textRenderer.getWidth(String.valueOf(r.count)) + 4;
+				if (rx + w > width && rx > 0) {
+					rows++;
+					rx = 0;
+				}
+				rx += w + 3;
+			}
+			height += 2 + rows * 14;
+		}
+		Layout l = new Layout(width, content, extrasKey, lines, sizes, embedLines, Math.max(LINE, height));
 		layouts.put(m, l);
 		return l;
 	}
@@ -1901,7 +2341,7 @@ public final class DiscordScreen extends Screen {
 					x = 0;
 				}
 				flush(line, run, runX);
-				line.add(new Seg(x, null, p.emojiUrl()));
+				line.add(new Seg(x, null, p.emojiUrl(), null));
 				x += EMOJI + 1;
 				runX = x;
 				continue;
@@ -1931,6 +2371,14 @@ public final class DiscordScreen extends Screen {
 					word = word.substring(part.length());
 					w = textRenderer.getWidth(word);
 				}
+				String trimmed = word.trim();
+				if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) { // clickable link
+					flush(line, run, runX);
+					line.add(new Seg(x, word, null, trimmed));
+					x += w;
+					runX = x;
+					continue;
+				}
 				if (run.length() == 0)
 					runX = x;
 				run.append(word);
@@ -1944,7 +2392,7 @@ public final class DiscordScreen extends Screen {
 
 	private static void flush(List<Seg> line, StringBuilder run, int runX) {
 		if (run.length() > 0) {
-			line.add(new Seg(runX, run.toString(), null));
+			line.add(new Seg(runX, run.toString(), null, null));
 			run.setLength(0);
 		}
 	}
@@ -2008,6 +2456,17 @@ public final class DiscordScreen extends Screen {
 					imageAction(im, 1);
 				});
 				break;
+			}
+			if (m.id != null && (g == null || (g.permissions(c) & (1L << 6)) != 0 || !m.reactions.isEmpty())) { // Add Reactions
+				labels.add("Add Reaction");
+				colors.add(TEXT);
+				actions.add(() -> openEmojiPicker(m, c));
+			}
+			boolean canPin = g == null || (g.permissions(c) & ((1L << 13) | (1L << 51))) != 0; // Manage / Pin Messages
+			if (canPin && normal) {
+				labels.add(m.pinned ? "Unpin Message" : "Pin Message");
+				colors.add(TEXT);
+				actions.add(() -> discord.pin(c, m, !m.pinned, err -> actionError = err == null ? null : "Couldn't change the pin: " + err));
 			}
 			labels.add("Mark Unread");
 			colors.add(TEXT);
@@ -2253,6 +2712,235 @@ public final class DiscordScreen extends Screen {
 			case "dnd" -> "Do Not Disturb";
 			default -> "Offline";
 		};
+	}
+
+	// ---------------------------------------------------------------- chat menu (the ... in the chat header)
+
+	private boolean convMenu;
+	private int convMenuX, convMenuY;
+
+	private void renderConvMenu(DrawContext ctx, int mx, int my) {
+		DChannel c = open;
+		if (c == null) {
+			convMenu = false;
+			return;
+		}
+		List<String> labels = new ArrayList<>(List.of("Search Messages", "Pinned Messages", c.muted ? "Unmute" : "Mute", "Mark As Read"));
+		List<Runnable> acts = List.of(
+				() -> openSearchPane(c),
+				() -> openPins(c),
+				() -> discord.setChannelMuted(c, !c.muted, err -> actionError = err == null ? null : "Couldn't change mute: " + err),
+				() -> discord.markRead(c));
+		int w = 0;
+		for (String l : labels)
+			w = Math.max(w, textRenderer.getWidth(l));
+		w += 20;
+		int rowH = 14, h = labels.size() * rowH + 6;
+		int x = Math.max(4, Math.min(convMenuX - w, width - w - 4)), y = Math.max(4, Math.min(convMenuY, height - h - 4));
+		buttons.add(new Btn(0, 0, width, height, () -> convMenu = false));
+		buttons.add(new Btn(x, y, x + w, y + h, () -> {
+		}));
+		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
+		for (int i = 0; i < labels.size(); i++) {
+			int ry = y + 3 + i * rowH;
+			boolean over = mx >= x && mx < x + w && my >= ry && my < ry + rowH;
+			if (over)
+				Glass.panel(ctx, x + 3, ry, x + w - 3, ry + rowH, BLURPLE);
+			ctx.drawText(textRenderer, labels.get(i), x + 10, ry + 3, over ? WHITE : TEXT, false);
+			Runnable a = acts.get(i);
+			buttons.add(new Btn(x, ry, x + w, ry + rowH, () -> {
+				convMenu = false;
+				a.run();
+			}));
+		}
+	}
+
+	// ---------------------------------------------------------------- message search
+
+	private DChannel searchChannel;
+	private boolean searchWhole, searchLoading;
+	private final List<DMessage> searchHits = new ArrayList<>();
+	private int searchTotal;
+	private String searchError, searchRan;
+
+	private void openSearchPane(DChannel c) {
+		searchChannel = c;
+		searchHits.clear();
+		searchTotal = 0;
+		searchError = null;
+		searchRan = null;
+		searchWhole = false;
+		setPane(Pane.SEARCH);
+	}
+
+	/** Runs the search: "from:name" picks the author, the rest is the text to find. */
+	private void runSearch(boolean more) {
+		DChannel c = searchChannel;
+		if (c == null || searchLoading)
+			return;
+		String q = msgSearchField.getText().trim();
+		String authorId = null;
+		java.util.regex.Matcher fm = Pattern.compile("(?i)\\bfrom:(\\S+)").matcher(q);
+		if (fm.find()) {
+			String who = fm.group(1).replaceFirst("^@", "").toLowerCase(Locale.ROOT);
+			DUser found = findUser(c, who);
+			if (found == null) {
+				searchError = "Nobody called \"" + fm.group(1) + "\" here - check the username";
+				return;
+			}
+			authorId = found.id;
+			q = (q.substring(0, fm.start()) + q.substring(fm.end())).trim();
+		}
+		if (q.isEmpty() && authorId == null)
+			return;
+		if (!more) {
+			searchHits.clear();
+			searchTotal = 0;
+			paneScroll = 0;
+		}
+		searchLoading = true;
+		searchError = null;
+		searchRan = msgSearchField.getText().trim();
+		discord.search(c, searchWhole && c.isGuild(), q, authorId, more ? searchHits.size() : 0, r -> {
+			searchLoading = false;
+			searchError = r.error();
+			searchHits.addAll(r.messages());
+			searchTotal = r.total();
+		});
+	}
+
+	/** A user by username or display name among the people of a chat / server you know about. */
+	private DUser findUser(DChannel c, String who) {
+		List<DUser> pool = new ArrayList<>();
+		if (store.me != null)
+			pool.add(store.me);
+		pool.addAll(c.recipients);
+		DGuild g = guildOf(c);
+		if (g != null)
+			for (DGuild.Member m : g.members.values())
+				pool.add(m.user);
+		for (DMessage m : c.messages)
+			if (m.author != null)
+				pool.add(m.author);
+		pool.addAll(store.users.values());
+		for (DUser u : pool)
+			if (u != null && u.username != null && u.username.equalsIgnoreCase(who))
+				return u;
+		for (DUser u : pool)
+			if (u != null && u.username != null && (u.name().equalsIgnoreCase(who) || (g != null && g.nameOf(u).equalsIgnoreCase(who))))
+				return u;
+		return null;
+	}
+
+	private void renderSearchPane(DrawContext ctx, int mx, int my, int x0, int y0, int x1, int y1) {
+		DChannel c = searchChannel;
+		ctx.drawText(textRenderer, "Search " + (c == null ? "" : (c.isGuild() ? "#" : "") + c.title()), x0 + 8, y0 + 6, WHITE, false);
+		int top = y0 + HEAD, left = x0 + 10, right = x1 - 12;
+		// Search box + scope
+		int fy = top + 6;
+		int bw = textRenderer.getWidth("Search") + 14;
+		Glass.panel(ctx, left, fy, right - bw - 4, fy + 16, INPUT_BG);
+		Glass.edge(ctx, left, fy, right - bw - 4, fy + 16, msgSearchField.isFocused() ? 0x805865F2 : DIVIDER);
+		msgSearchField.setX(left + 5);
+		msgSearchField.setY(fy + 4);
+		msgSearchField.setWidth(Math.max(20, right - bw - 14 - left));
+		pillButton(ctx, mx, my, right - bw, fy + 1, "Search", BLURPLE, () -> runSearch(false));
+		fy += 20;
+		if (c != null && c.isGuild()) {
+			segmented(ctx, mx, my, left, fy, new String[]{"This channel", "Whole server"}, searchWhole ? 1 : 0, i -> {
+				searchWhole = i == 1;
+				if (searchRan != null)
+					runSearch(false);
+			});
+			fy += 18;
+		}
+		ctx.drawText(textRenderer, textRenderer.trimToWidth("Words to find, and/or from:username for someone's messages", right - left), left, fy, 0xFF6D6F78, false);
+		fy += 12;
+		String status = searchLoading ? "Searching..." : searchError != null ? searchError
+				: searchRan == null ? null : searchTotal + " result" + (searchTotal == 1 ? "" : "s");
+		if (status != null) {
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(status, right - left), left, fy, searchError != null ? RED : MUTED, false);
+			fy += 12;
+		}
+		boolean more = !searchLoading && searchHits.size() < searchTotal && searchHits.size() < 500;
+		renderMessageList(ctx, mx, my, x0, fy, x1, y1, searchHits, m -> jumpToMessage(store.find(m.channelId) != null ? store.find(m.channelId) : c, m.id),
+				more ? () -> runSearch(true) : null);
+	}
+
+	// ---------------------------------------------------------------- pinned messages
+
+	private DChannel pinsChannel;
+	private List<DMessage> pinsList;
+	private boolean pinsFailed;
+
+	private void openPins(DChannel c) {
+		pinsChannel = c;
+		pinsList = null;
+		pinsFailed = false;
+		setPane(Pane.PINS);
+		discord.loadPins(c, list -> {
+			if (pinsChannel != c)
+				return;
+			pinsList = list == null ? new ArrayList<>() : list;
+			pinsFailed = list == null;
+		});
+	}
+
+	private void renderPinsPane(DrawContext ctx, int mx, int my, int x0, int y0, int x1, int y1) {
+		DChannel c = pinsChannel;
+		ctx.drawText(textRenderer, "📌 Pinned in " + (c == null ? "" : (c.isGuild() ? "#" : "") + c.title()), x0 + 8, y0 + 6, WHITE, false);
+		int top = y0 + HEAD;
+		if (pinsList == null) {
+			center(ctx, "Loading...", (x0 + x1) / 2, (top + y1) / 2, MUTED);
+			return;
+		}
+		if (pinsList.isEmpty()) {
+			center(ctx, pinsFailed ? "Couldn't load the pins" : "No pinned messages here yet", (x0 + x1) / 2, (top + y1) / 2, MUTED);
+			return;
+		}
+		renderMessageList(ctx, mx, my, x0, top, x1, y1, pinsList, m -> jumpToMessage(c, m.id), null);
+	}
+
+	/** A list of message cards (search results, pins): click one to jump to it; optional "More results" at the end. */
+	private void renderMessageList(DrawContext ctx, int mx, int my, int x0, int top, int x1, int bottom, List<DMessage> list,
+								   java.util.function.Consumer<DMessage> click, Runnable more) {
+		int textX = x0 + 30, textW = x1 - textX - 14;
+		int[] heights = new int[list.size()];
+		int total = 4 + (more != null ? 20 : 0);
+		for (int i = 0; i < list.size(); i++) {
+			heights[i] = 12 + LINE + 1 + layout(list.get(i), textW).height() + 8;
+			total += heights[i];
+		}
+		paneScroll = Math.max(0, Math.min(paneScroll, Math.max(0, total - (bottom - top))));
+		ctx.enableScissor(x0, top, x1, bottom);
+		int y = top + 4 - (int) paneScroll, scale = RemoteImages.guiScale();
+		for (int i = 0; i < list.size(); i++) {
+			DMessage m = list.get(i);
+			int h = heights[i];
+			if (y + h >= top && y <= bottom) {
+				DChannel c = store.find(m.channelId);
+				DGuild g = guildOf(c);
+				boolean hover = mx >= x0 && mx < x1 - 8 && my >= y && my < y + h - 4 && my >= top && my < bottom;
+				Glass.panel(ctx, x0 + 4, y, x1 - 10, y + h - 4, hover ? 0x28FFFFFF : 0x30000000);
+				String where = (c != null ? (c.isGuild() ? "#" : "") + c.title() : "") + (m.time != null ? "  -  " + time(m) : "");
+				ctx.drawText(textRenderer, textRenderer.trimToWidth(where, x1 - x0 - 20), x0 + 8, y + 3, 0xFF80848E, false);
+				int ty = y + 14;
+				drawAvatar(ctx, m.author == null ? null : m.author.avatarUrl(), x0 + 8, ty, 16, scale, 0xFF4E5058);
+				String name = g != null ? g.nameOf(m.author) : m.author == null ? "Unknown" : m.author.name();
+				ctx.drawText(textRenderer, name, textX, ty, WHITE, false);
+				if (hover) {
+					ctx.drawText(textRenderer, "Jump", x1 - 14 - textRenderer.getWidth("Jump"), ty, LINK, false);
+					buttons.add(new Btn(x0 + 4, Math.max(y, top), x1 - 10, Math.min(y + h - 4, bottom), () -> click.accept(m)));
+				}
+				drawBody(ctx, m, layout(m, textW), textX, ty + LINE + 1, textW, TEXT, mx, my, top, bottom);
+			}
+			y += h;
+		}
+		if (more != null && y + 16 >= top && y <= bottom)
+			pillButton(ctx, mx, my, x0 + 8, y + 2, "More results", 0xFF4E5058, more);
+		ctx.disableScissor();
+		scrollbar(ctx, mx, my, x1, top, bottom, total, paneRef, false);
 	}
 
 	// ---------------------------------------------------------------- mentions view
@@ -2688,6 +3376,26 @@ public final class DiscordScreen extends Screen {
 				smallButton(ctx, cx - pw - 4, by + 1, ping, mouseX, mouseY, () -> replyPing = !replyPing);
 			}
 		}
+		// "... is typing" (people who typed in the last 10 seconds)
+		if (open != null && !open.typing.isEmpty()) {
+			long now = System.currentTimeMillis();
+			open.typing.values().removeIf(t -> t < now);
+			List<String> who = new ArrayList<>();
+			DGuild tg = guildOf(open);
+			for (String id : open.typing.keySet()) {
+				DUser u = store.users.get(id);
+				if (u != null)
+					who.add(tg != null ? tg.nameOf(u) : u.name());
+			}
+			if (!who.isEmpty()) {
+				String t = who.size() == 1 ? who.get(0) + " is typing..." : who.size() <= 3 ? String.join(", ", who) + " are typing..." : "Several people are typing...";
+				int ty = y - bar - (attachment != null || attachmentStatus != null ? 40 : 0) - 9;
+				int dots = (int) (now / 300 % 3);
+				for (int k = 0; k < 3; k++)
+					ctx.fill(x0 + 10 + k * 3, ty + 4, x0 + 12 + k * 3, ty + 6, k == dots ? WHITE : MUTED);
+				ctx.drawText(textRenderer, textRenderer.trimToWidth(t, x1 - x0 - 40), x0 + 22, ty + 1, TEXT, false);
+			}
+		}
 		if (actionError != null) {
 			int ey = y - bar - 12;
 			ctx.drawText(textRenderer, textRenderer.trimToWidth(actionError, x1 - x0 - 20), x0 + 10, ey, RED, false);
@@ -2719,42 +3427,281 @@ public final class DiscordScreen extends Screen {
 			ctx.drawText(textRenderer, ":)", ex + 3, y + 7, MUTED, false);
 		if (mouseX >= ex && mouseX < ex + 16 && mouseY >= y && mouseY < y + INPUT_H)
 			buttons.add(new Btn(ex, y, ex + 16, y + INPUT_H, () -> {
-				emojiPicker = !emojiPicker;
-				shotPicker = false;
+				if (emojiPicker)
+					closeEmojiPicker();
+				else
+					openEmojiPicker(null, null);
 			}));
 	}
 
+	// ---------------------------------------------------------------- emoji picker (search, recent, server emojis)
+
+	/** An emoji you can pick: a normal one (shortcode) or a server emoji. */
+	private record PickItem(String name, String url, String code) {
+		boolean custom() {
+			return code != null;
+		}
+	}
+
+	private TextFieldWidget emojiField;
+	private double emojiScroll;
+	/** Reacting instead of typing: the message the picked emoji goes on. */
+	private DMessage reactTarget;
+	private DChannel reactChannel;
+	/** ":name:" of server emojis you picked -> the real "<:name:id>" sent to Discord. */
+	private final Map<String, String> customEmojiCodes = new HashMap<>();
+
+	private void openEmojiPicker(DMessage target, DChannel c) {
+		reactTarget = target;
+		reactChannel = c;
+		emojiPicker = true;
+		shotPicker = false;
+		emojiScroll = 0;
+		emojiField.setText("");
+		updateFocus();
+	}
+
+	private void closeEmojiPicker() {
+		emojiPicker = false;
+		reactTarget = null;
+		reactChannel = null;
+		updateFocus();
+	}
+
+	/** Every emoji the picker can show for this chat: the open server's own first, then the normal ones. */
+	private List<PickItem> allEmojis() {
+		List<PickItem> out = new ArrayList<>();
+		DGuild g = guildOf(reactChannel != null ? reactChannel : open);
+		if (g != null)
+			for (DGuild.Emoji e : g.emojis)
+				if (!e.animated()) // animated ones need Nitro to send
+					out.add(new PickItem(e.name(), e.url(), e.code()));
+		for (Map.Entry<String, String> e : Emojis.CODES.entrySet())
+			out.add(new PickItem(e.getKey(), Emojis.twemojiUrl(e.getValue()), null));
+		return out;
+	}
+
+	private List<PickItem> recentEmojis() {
+		List<PickItem> all = allEmojis(), out = new ArrayList<>();
+		for (String key : Config.get().recentEmojis)
+			for (PickItem p : all)
+				if (key.equals(p.custom() ? p.code() : p.name())) {
+					out.add(p);
+					break;
+				}
+		return out;
+	}
+
+	private void useEmoji(PickItem p) {
+		Config cfg = Config.get();
+		String key = p.custom() ? p.code() : p.name();
+		cfg.recentEmojis.remove(key);
+		cfg.recentEmojis.add(0, key);
+		while (cfg.recentEmojis.size() > 20)
+			cfg.recentEmojis.remove(cfg.recentEmojis.size() - 1);
+		cfg.save();
+		if (reactTarget != null) {
+			DMessage m = reactTarget;
+			DChannel c = reactChannel;
+			String name = p.custom() ? p.name() : Emojis.CODES.get(p.name());
+			String id = p.custom() ? p.code().replaceAll("^<a?:[^:]+:(\\d+)>$", "$1") : null;
+			discord.react(c, m, name, id, true, err -> actionError = err == null ? null : "Couldn't react: " + err);
+			closeEmojiPicker();
+			return;
+		}
+		if (p.custom())
+			customEmojiCodes.put(p.name(), p.code());
+		input.write(":" + p.name() + ": ");
+	}
+
 	private void renderEmojiPicker(DrawContext ctx, int mouseX, int mouseY, int x1) {
-		List<Map.Entry<String, String>> all = new ArrayList<>(Emojis.CODES.entrySet());
-		int cols = 12, cell = 16, rows = (all.size() + cols - 1) / cols;
-		int w = cols * cell + 8, h = Math.min(rows * cell + 20, inputY() - msgTop() - 8);
+		String q = emojiField.getText().trim().toLowerCase(Locale.ROOT).replace(":", "");
+		List<PickItem> all = allEmojis();
+		// Sections: Recent, this server, everything (or just the matches when searching).
+		List<String> titles = new ArrayList<>();
+		List<List<PickItem>> sections = new ArrayList<>();
+		if (q.isEmpty()) {
+			List<PickItem> recent = recentEmojis();
+			if (!recent.isEmpty()) {
+				titles.add("RECENT");
+				sections.add(recent);
+			}
+			List<PickItem> server = new ArrayList<>(), normal = new ArrayList<>();
+			for (PickItem p : all)
+				(p.custom() ? server : normal).add(p);
+			if (!server.isEmpty()) {
+				DGuild g = guildOf(reactChannel != null ? reactChannel : open);
+				titles.add((g != null ? g.name : "SERVER").toUpperCase(Locale.ROOT));
+				sections.add(server);
+			}
+			titles.add("EMOJIS");
+			sections.add(normal);
+		} else {
+			List<PickItem> found = new ArrayList<>();
+			for (PickItem p : all)
+				if (p.name().toLowerCase(Locale.ROOT).contains(q))
+					found.add(p);
+			titles.add(found.isEmpty() ? "NO MATCHES" : "MATCHES");
+			sections.add(found);
+		}
+		int cols = 10, cell = 16;
+		int w = cols * cell + 14, h = Math.min(190, inputY() - msgTop() - 8);
 		int x0 = x1 - 8 - w, y1 = inputY() - 4, y0 = y1 - h;
+		buttons.add(new Btn(x0, y0, x0 + w, y1, () -> {
+		}));
 		Glass.panel(ctx, x0, y0, x0 + w, y1, POPUP);
 		Glass.edge(ctx, x0, y0, x0 + w, y1, BORDER);
+		// Search box
+		Glass.panel(ctx, x0 + 4, y0 + 4, x0 + w - 4, y0 + 18, INPUT_BG);
+		Glass.edge(ctx, x0 + 4, y0 + 4, x0 + w - 4, y0 + 18, 0x605865F2);
+		emojiField.setX(x0 + 8);
+		emojiField.setY(y0 + 7);
+		emojiField.setWidth(w - 16);
+		if (reactTarget != null)
+			ctx.drawText(textRenderer, "Pick a reaction", x0 + 6, y0 + 21, BLURPLE, false);
+		int top = y0 + (reactTarget != null ? 32 : 22), bottom = y1 - 14;
+		int total = 0;
+		for (List<PickItem> sec : sections)
+			total += 12 + ((sec.size() + cols - 1) / cols) * cell + 2;
+		emojiScroll = Math.max(0, Math.min(emojiScroll, Math.max(0, total - (bottom - top))));
 		int scale = RemoteImages.guiScale();
 		String hoverName = null;
-		ctx.enableScissor(x0, y0 + 4, x0 + w, y1 - 14);
-		for (int i = 0; i < all.size(); i++) {
-			int cx = x0 + 4 + (i % cols) * cell, cy = y0 + 4 + (i / cols) * cell;
-			if (cy > y1 - 14)
-				break;
-			Map.Entry<String, String> e = all.get(i);
-			boolean over = mouseX >= cx && mouseX < cx + cell && mouseY >= cy && mouseY < cy + cell;
-			if (over) {
-				ctx.fill(cx, cy, cx + cell, cy + cell, HOVER);
-				hoverName = ":" + e.getKey() + ":";
-				buttons.add(new Btn(cx, cy, cx + cell, cy + cell, () -> {
-					input.write(":" + e.getKey() + ": ");
-					setFocused(input);
-				}));
+		ctx.enableScissor(x0, top, x0 + w, bottom);
+		int y = top - (int) emojiScroll;
+		for (int s = 0; s < sections.size(); s++) {
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(titles.get(s), w - 10), x0 + 5, y + 2, 0xFF80848E, false);
+			y += 12;
+			List<PickItem> sec = sections.get(s);
+			for (int i = 0; i < sec.size(); i++) {
+				int cx = x0 + 4 + (i % cols) * cell, cy = y + (i / cols) * cell;
+				if (cy + cell < top || cy > bottom)
+					continue;
+				PickItem p = sec.get(i);
+				boolean over = mouseX >= cx && mouseX < cx + cell && mouseY >= cy && mouseY < cy + cell && mouseY >= top && mouseY < bottom;
+				if (over) {
+					Glass.panel(ctx, cx, cy, cx + cell, cy + cell, HOVER);
+					hoverName = ":" + p.name() + ":";
+					buttons.add(new Btn(cx, cy, cx + cell, cy + cell, () -> useEmoji(p)));
+				}
+				RemoteImages.Loaded tex = RemoteImages.get(p.url(), 12 * scale, 12 * scale);
+				if (tex != null)
+					ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), cx + 2, cy + 2, 0f, 0f, 12, 12, tex.width(), tex.height(), tex.width(), tex.height());
 			}
-			RemoteImages.Loaded tex = RemoteImages.get(Emojis.twemojiUrl(e.getValue()), 12 * scale, 12 * scale);
-			if (tex != null)
-				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), cx + 2, cy + 2, 0f, 0f, 12, 12, tex.width(), tex.height(), tex.width(), tex.height());
+			y += ((sec.size() + cols - 1) / cols) * cell + 2;
 		}
 		ctx.disableScissor();
-		ctx.drawText(textRenderer, hoverName != null ? hoverName : "Click to add  -  or type :name:", x0 + 4, y1 - 11, MUTED, false);
+		scrollbar(ctx, mouseX, mouseY, x0 + w, top, bottom, total, new ScrollRef() {
+			public double get() {
+				return emojiScroll;
+			}
+
+			public void set(double v) {
+				emojiScroll = v;
+			}
+		}, false);
+		ctx.drawText(textRenderer, textRenderer.trimToWidth(hoverName != null ? hoverName : "Search, or type :name: in the box", w - 8), x0 + 4, y1 - 11, MUTED, false);
 	}
+
+	// ---------------------------------------------------------------- emoji autocomplete (":fi" in the message box)
+
+	private final List<PickItem> emojiSugs = new ArrayList<>();
+	private int eSugIndex, eSugStart = -1, eSugDismissedAt = -1;
+
+	private void updateEmojiSuggestions() {
+		emojiSugs.clear();
+		eSugStart = -1;
+		if (open == null || !chatShown() || !input.visible || !canSendHere() || emojiPicker)
+			return;
+		String text = input.getText();
+		int cur = Math.min(input.getCursor(), text.length());
+		int at = -1;
+		for (int i = cur - 1; i >= 0 && cur - i <= 33; i--) {
+			char ch = text.charAt(i);
+			if (ch == ':') {
+				if (i == 0 || Character.isWhitespace(text.charAt(i - 1)))
+					at = i;
+				break;
+			}
+			if (!(Character.isLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '+'))
+				break;
+		}
+		if (at < 0 || cur - at < 3) { // at least ":xy"
+			eSugDismissedAt = -1;
+			return;
+		}
+		if (at == eSugDismissedAt)
+			return;
+		String q = text.substring(at + 1, cur).toLowerCase(Locale.ROOT);
+		List<PickItem> starts = new ArrayList<>(), contains = new ArrayList<>();
+		for (PickItem p : allEmojis()) {
+			String n = p.name().toLowerCase(Locale.ROOT);
+			if (n.startsWith(q))
+				starts.add(p);
+			else if (n.contains(q))
+				contains.add(p);
+		}
+		starts.addAll(contains);
+		for (int i = 0; i < Math.min(8, starts.size()); i++)
+			emojiSugs.add(starts.get(i));
+		eSugStart = at;
+		eSugIndex = Math.max(0, Math.min(eSugIndex, emojiSugs.size() - 1));
+	}
+
+	private void renderEmojiSuggestions(DrawContext ctx, int mouseX, int mouseY, int x0) {
+		if (emojiSugs.isEmpty())
+			return;
+		int w = 170, rowH = 14, h = emojiSugs.size() * rowH + 16;
+		int bx = x0 + 6, y1 = msgBottom() - 2, y0 = y1 - h;
+		Glass.panel(ctx, bx, y0, bx + w, y1, POPUP);
+		Glass.edge(ctx, bx, y0, bx + w, y1, BORDER);
+		ctx.drawText(textRenderer, "EMOJIS", bx + 5, y0 + 4, 0xFF80848E, false);
+		int scale = RemoteImages.guiScale();
+		for (int i = 0; i < emojiSugs.size(); i++) {
+			PickItem p = emojiSugs.get(i);
+			int ry = y0 + 14 + i * rowH;
+			boolean over = mouseX >= bx && mouseX < bx + w && mouseY >= ry && mouseY < ry + rowH;
+			if (over)
+				eSugIndex = i;
+			if (i == eSugIndex)
+				ctx.fill(bx + 2, ry, bx + w - 2, ry + rowH, SELECTED);
+			RemoteImages.Loaded tex = RemoteImages.get(p.url(), 10 * scale, 10 * scale);
+			if (tex != null)
+				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), bx + 5, ry + 2, 0f, 0f, 10, 10, tex.width(), tex.height(), tex.width(), tex.height());
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(":" + p.name() + ":", w - 24), bx + 19, ry + 3, WHITE, false);
+			if (over)
+				buttons.add(new Btn(bx, ry, bx + w, ry + rowH, () -> applyEmojiSuggestion(p)));
+		}
+	}
+
+	private void applyEmojiSuggestion(PickItem p) {
+		String text = input.getText();
+		int cur = Math.min(input.getCursor(), text.length());
+		if (eSugStart < 0 || eSugStart > cur)
+			return;
+		String insert = ":" + p.name() + ": ";
+		input.setText(text.substring(0, eSugStart) + insert + text.substring(cur));
+		input.setCursor(eSugStart + insert.length(), false);
+		if (p.custom())
+			customEmojiCodes.put(p.name(), p.code());
+		Config cfg = Config.get();
+		String key = p.custom() ? p.code() : p.name();
+		cfg.recentEmojis.remove(key);
+		cfg.recentEmojis.add(0, key);
+		while (cfg.recentEmojis.size() > 20)
+			cfg.recentEmojis.remove(cfg.recentEmojis.size() - 1);
+		cfg.save();
+		emojiSugs.clear();
+		eSugDismissedAt = -1;
+		setFocused(input);
+	}
+
+	/** ":name:" of picked server emojis -> "<:name:id>". */
+	private String applyCustomEmojis(String text) {
+		for (Map.Entry<String, String> e : customEmojiCodes.entrySet())
+			text = text.replace(":" + e.getKey() + ":", e.getValue());
+		return text;
+	}
+
 
 	private List<File> screenshots() {
 		File dir = new File(MinecraftClient.getInstance().runDirectory, "screenshots");
@@ -2840,7 +3787,7 @@ public final class DiscordScreen extends Screen {
 			return;
 		if (!canSendHere())
 			return;
-		String text = Emojis.fromShortcodes(applyMentions(input.getText().trim()));
+		String text = Emojis.fromShortcodes(applyCustomEmojis(applyMentions(input.getText().trim())));
 		actionError = null;
 		if (editing != null) { // save the edit
 			DMessage m = editing;
@@ -2860,6 +3807,9 @@ public final class DiscordScreen extends Screen {
 		replyingTo = null;
 		input.setText("");
 		chosenMentions.clear();
+		customEmojiCodes.clear();
+		if (open != null)
+			DRAFTS.remove(open.id);
 		suggestions.clear();
 		attachment = null;
 		attachmentStatus = null;
@@ -3029,7 +3979,7 @@ public final class DiscordScreen extends Screen {
 				}
 			}
 		// Top bar of the window: drag to move it.
-		if (click.button() == 0 && in && messageMenu == null && guildMenu == null && profileUser == null && !searchOpen
+		if (click.button() == 0 && in && messageMenu == null && guildMenu == null && profileUser == null && !searchOpen && !convMenu && reactPopup == null
 				&& mx >= wx0 && mx < wx1 && my >= wy0 && my < wy0 + HEAD) {
 			drag = Drag.MOVE;
 			dragX = (int) mx - wx0;
@@ -3042,7 +3992,9 @@ public final class DiscordScreen extends Screen {
 		}
 		// Click outside a picker closes it.
 		if (emojiPicker || shotPicker) {
-			emojiPicker = shotPicker = false;
+			shotPicker = false;
+			if (emojiPicker)
+				closeEmojiPicker();
 		}
 		return super.mouseClicked(click, doubled);
 	}
@@ -3084,8 +4036,46 @@ public final class DiscordScreen extends Screen {
 			return true;
 		}
 		if ((emojiPicker || shotPicker) && key == GLFW.GLFW_KEY_ESCAPE) {
-			emojiPicker = shotPicker = false;
+			shotPicker = false;
+			if (emojiPicker)
+				closeEmojiPicker();
 			return true;
+		}
+		// Emoji picker search: Enter picks the first match.
+		if (emojiPicker && getFocused() == emojiField && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+			String q = emojiField.getText().trim().toLowerCase(Locale.ROOT).replace(":", "");
+			for (PickItem p : allEmojis())
+				if (!q.isEmpty() && p.name().toLowerCase(Locale.ROOT).contains(q)) {
+					useEmoji(p);
+					if (emojiPicker)
+						closeEmojiPicker();
+					break;
+				}
+			return true;
+		}
+		// Emoji suggestions (":fi"): arrows, Tab / Enter, Esc.
+		if (!emojiSugs.isEmpty() && loggedIn()) {
+			switch (key) {
+				case GLFW.GLFW_KEY_UP -> {
+					eSugIndex = Math.floorMod(eSugIndex - 1, emojiSugs.size());
+					return true;
+				}
+				case GLFW.GLFW_KEY_DOWN -> {
+					eSugIndex = Math.floorMod(eSugIndex + 1, emojiSugs.size());
+					return true;
+				}
+				case GLFW.GLFW_KEY_TAB, GLFW.GLFW_KEY_ENTER, GLFW.GLFW_KEY_KP_ENTER -> {
+					applyEmojiSuggestion(emojiSugs.get(eSugIndex));
+					return true;
+				}
+				case GLFW.GLFW_KEY_ESCAPE -> {
+					eSugDismissedAt = eSugStart;
+					emojiSugs.clear();
+					return true;
+				}
+				default -> {
+				}
+			}
 		}
 		if (profileUser != null && key == GLFW.GLFW_KEY_ESCAPE) {
 			profileUser = null;
@@ -3097,6 +4087,16 @@ public final class DiscordScreen extends Screen {
 		}
 		if (guildMenu != null && key == GLFW.GLFW_KEY_ESCAPE) {
 			guildMenu = null;
+			return true;
+		}
+		if ((convMenu || reactPopup != null) && key == GLFW.GLFW_KEY_ESCAPE) {
+			convMenu = false;
+			reactPopup = null;
+			return true;
+		}
+		// Message search: Enter searches.
+		if (pane == Pane.SEARCH && loggedIn() && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+			runSearch(false);
 			return true;
 		}
 		// Server search: Enter goes to the first match, Esc closes it.
@@ -3188,7 +4188,7 @@ public final class DiscordScreen extends Screen {
 		}
 		// The open key closes the window again (unless you're typing).
 		if (dev.adyzs0.igdiscord.IgDiscord.openKey.matchesKey(input) && (open == null || this.input.getText().isEmpty())
-				&& getFocused() != friendField && getFocused() != searchField) {
+				&& getFocused() != friendField && getFocused() != searchField && getFocused() != msgSearchField && getFocused() != emojiField) {
 			close();
 			return true;
 		}

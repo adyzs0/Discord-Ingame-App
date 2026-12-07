@@ -30,6 +30,13 @@ public final class IgDiscord implements ClientModInitializer {
 				GLFW.GLFW_KEY_U, KeyBinding.Category.create(Identifier.of("igdiscord", "main"))));
 
 		MenuButton.register();
+		// Pop-ups: on the in-game HUD, and on top of any menu that's open.
+		net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.addLast(Identifier.of("igdiscord", "notifications"), (ctx, tick) -> {
+			if (MinecraftClient.getInstance().currentScreen == null)
+				Notify.renderAll(ctx);
+		});
+		net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.AFTER_INIT.register((client, screen, w, h) ->
+				net.fabricmc.fabric.api.client.screen.v1.ScreenEvents.afterRender(screen).register((s, ctx, mx, my, delta) -> Notify.renderAll(ctx)));
 		Discord.INSTANCE.store.listeners.add(IgDiscord::onMessage);
 		if (cfg.connectOnStart) {
 			String saved = TokenStore.load();
