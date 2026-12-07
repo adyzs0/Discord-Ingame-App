@@ -15,6 +15,13 @@ public final class DUser {
 	/** From their profile (loaded when you open it). */
 	public String bio, pronouns;
 	public boolean profileLoaded, profileLoading;
+	/** Profile banner picture hash, or the banner colour (0 = none). */
+	public String banner;
+	public int bannerColor;
+
+	public String bannerUrl() {
+		return banner == null ? null : "https://cdn.discordapp.com/banners/" + id + "/" + banner + ".png?size=480";
+	}
 
 	public DUser(String id) {
 		this.id = id;

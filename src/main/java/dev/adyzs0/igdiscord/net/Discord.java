@@ -288,7 +288,9 @@ public final class Discord {
 				 "CALL_CREATE", "RESUMED", "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE", "GUILD_ROLE_CREATE",
 				 "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_MEMBERS_CHUNK",
 				 "GUILD_MEMBER_LIST_UPDATE", "USER_SETTINGS_UPDATE", "RELATIONSHIP_ADD", "RELATIONSHIP_UPDATE",
-				 "RELATIONSHIP_REMOVE", "PRESENCE_UPDATE", "VOICE_STATE_UPDATE" -> true;
+				 "RELATIONSHIP_REMOVE", "PRESENCE_UPDATE", "VOICE_STATE_UPDATE", "MESSAGE_REACTION_ADD",
+				 "MESSAGE_REACTION_REMOVE", "MESSAGE_REACTION_REMOVE_ALL", "MESSAGE_REACTION_REMOVE_EMOJI", "TYPING_START",
+				 "USER_GUILD_SETTINGS_UPDATE", "GUILD_EMOJIS_UPDATE" -> true;
 			default -> false;
 		};
 	}
@@ -340,12 +342,26 @@ public final class Discord {
 	}
 
 	/** Parts of a server object the chat never uses (dropped right away to save memory). */
-	private static final String[] HEAVY = {"emojis", "stickers", "presences", "threads",
+	private static final String[] HEAVY = {"stickers", "presences", "threads",
 			"activity_instances", "guild_scheduled_events", "stage_instances", "embedded_activities", "soundboard_sounds"};
 
 	private static JsonObject slimGuild(JsonObject g) {
 		for (String k : HEAVY)
 			g.remove(k);
+		// Emojis: keep only id / name / animated / available (for the emoji picker).
+		if (g.has("emojis") && g.get("emojis").isJsonArray()) {
+			JsonArray slim = new JsonArray();
+			for (JsonElement e : g.getAsJsonArray("emojis")) {
+				if (!e.isJsonObject())
+					continue;
+				JsonObject src = e.getAsJsonObject(), em = new JsonObject();
+				for (String k : new String[]{"id", "name", "animated", "available"})
+					if (src.has(k))
+						em.add(k, src.get(k));
+				slim.add(em);
+			}
+			g.add("emojis", slim);
+		}
 		return g;
 	}
 
@@ -441,6 +457,10 @@ public final class Discord {
 				case "RELATIONSHIP_REMOVE" -> store.relationshipRemove(o);
 				case "PRESENCE_UPDATE" -> store.presence(o);
 				case "VOICE_STATE_UPDATE" -> store.voiceState(o);
+				case "MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE", "MESSAGE_REACTION_REMOVE_ALL", "MESSAGE_REACTION_REMOVE_EMOJI" -> store.reaction(t, o);
+				case "TYPING_START" -> store.typing(o);
+				case "USER_GUILD_SETTINGS_UPDATE" -> store.guildSetting(o);
+				case "GUILD_EMOJIS_UPDATE" -> store.emojisUpdate(o);
 				case "CHANNEL_RECIPIENT_ADD" -> {
 					DChannel c = store.channels.get(Json.str(o, "channel_id"));
 					if (c != null && o.has("user")) {
@@ -853,6 +873,221 @@ public final class Discord {
 	/** Leaves a server (Discord then sends GUILD_DELETE, which removes it here). */
 	public void leaveGuild(DGuild g, java.util.function.Consumer<String> done) {
 		act(jsonRequest("DELETE", "/users/@me/guilds/" + g.id, "{\"lurking\":false}"), done);
+	}
+
+	// ---------------------------------------------------------------- reactions, pins, search, jumping, typing, muting
+
+	private static String enc(String s) {
+		return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+	}
+
+	/** Adds or removes your reaction (shown right away; Discord's event confirms it). */
+	public void react(DChannel c, DMessage m, String name, String emojiId, boolean add, java.util.function.Consumer<String> done) {
+		if (token == null || m.id == null)
+			return;
+		DMessage.Reaction r = null;
+		for (DMessage.Reaction x : m.reactions)
+			if (emojiId != null ? emojiId.equals(x.id) : x.id == null && name.equals(x.name))
+				r = x;
+		if (add && (r == null || !r.me)) {
+			if (r == null) {
+				r = new DMessage.Reaction(name, emojiId, false);
+				m.reactions.add(r);
+			}
+			r.me = true;
+			r.count++;
+		} else if (!add && r != null && r.me) {
+			r.me = false;
+			r.count--;
+			if (r.count <= 0)
+				m.reactions.remove(r);
+		} else {
+			return;
+		}
+		String key = enc(emojiId != null ? name + ":" + emojiId : name);
+		act(jsonRequest(add ? "PUT" : "DELETE", "/channels/" + c.id + "/messages/" + m.id + "/reactions/" + key + "/@me", null), done);
+	}
+
+	/** Who reacted with one emoji (first 25). */
+	public void reactionUsers(DChannel c, DMessage m, DMessage.Reaction r, java.util.function.Consumer<java.util.List<DUser>> done) {
+		call(request("/channels/" + c.id + "/messages/" + m.id + "/reactions/" + enc(r.key()) + "?limit=25").GET().build())
+				.whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+					java.util.List<DUser> out = new java.util.ArrayList<>();
+					if (err == null && res.statusCode() == 200)
+						try {
+							for (JsonElement e : JsonParser.parseString(res.body()).getAsJsonArray())
+								out.add(store.user(e.getAsJsonObject()));
+						} catch (Exception ignored) {
+						}
+					done.accept(out);
+				}));
+	}
+
+	/** Pins / unpins a message (DMs and group chats: anyone; servers: needs the pin permission). */
+	public void pin(DChannel c, DMessage m, boolean pin, java.util.function.Consumer<String> done) {
+		if (token == null || m.id == null)
+			return;
+		act(jsonRequest(pin ? "PUT" : "DELETE", "/channels/" + c.id + "/pins/" + m.id, null), err -> {
+			if (err == null)
+				m.pinned = pin;
+			if (done != null)
+				done.accept(err);
+		});
+	}
+
+	/** The chat's pinned messages, newest first; null if they couldn't be loaded. */
+	public void loadPins(DChannel c, java.util.function.Consumer<java.util.List<DMessage>> done) {
+		call(request("/channels/" + c.id + "/pins").GET().build()).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (err == null && res.statusCode() == 200)
+				try {
+					java.util.List<DMessage> out = new java.util.ArrayList<>();
+					for (JsonElement e : JsonParser.parseString(res.body()).getAsJsonArray())
+						out.add(DMessage.from(e.getAsJsonObject(), store));
+					done.accept(out);
+					return;
+				} catch (Exception ignored) {
+				}
+			done.accept(null);
+		}));
+	}
+
+	/** Search results: the matching messages and how many there are in total, or an error. */
+	public record SearchResult(java.util.List<DMessage> messages, int total, String error) {
+	}
+
+	/**
+	 * Discord's message search: in one DM / group chat, or in a server (one channel or all of it). {@code text} and
+	 * {@code authorId} may each be empty.
+	 */
+	public void search(DChannel c, boolean wholeServer, String text, String authorId, int offset, java.util.function.Consumer<SearchResult> done) {
+		StringBuilder path = new StringBuilder(c.isGuild() ? "/guilds/" + c.guildId + "/messages/search?" : "/channels/" + c.id + "/messages/search?");
+		if (c.isGuild() && !wholeServer)
+			path.append("channel_id=").append(c.id).append('&');
+		if (text != null && !text.isBlank())
+			path.append("content=").append(enc(text.trim())).append('&');
+		if (authorId != null)
+			path.append("author_id=").append(authorId).append('&');
+		path.append("offset=").append(offset);
+		call(request(path.toString()).GET().build()).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (err != null) {
+				done.accept(new SearchResult(java.util.List.of(), 0, "Can't reach Discord"));
+				return;
+			}
+			if (res.statusCode() == 202) {
+				done.accept(new SearchResult(java.util.List.of(), 0, "Discord is still preparing search here - try again in a moment"));
+				return;
+			}
+			if (res.statusCode() != 200) {
+				done.accept(new SearchResult(java.util.List.of(), 0, reason(res)));
+				return;
+			}
+			try {
+				JsonObject o = JsonParser.parseString(res.body()).getAsJsonObject();
+				java.util.List<DMessage> out = new java.util.ArrayList<>();
+				for (JsonElement group : o.getAsJsonArray("messages")) {
+					JsonObject hit = null;
+					for (JsonElement e : group.getAsJsonArray()) // each result comes with a little context
+						if (hit == null || (e.getAsJsonObject().has("hit") && e.getAsJsonObject().get("hit").getAsBoolean()))
+							hit = e.getAsJsonObject();
+					if (hit != null)
+						out.add(DMessage.from(hit, store));
+				}
+				done.accept(new SearchResult(out, Json.integer(o, "total_results"), null));
+			} catch (Exception e) {
+				done.accept(new SearchResult(java.util.List.of(), 0, "Couldn't read the results"));
+			}
+		}));
+	}
+
+	/** Loads the messages around one message (to jump to it). Calls back with whether it worked. */
+	public void loadAround(DChannel c, String messageId, java.util.function.Consumer<Boolean> done) {
+		if (token == null)
+			return;
+		c.loadingHistory = true;
+		call(request("/channels/" + c.id + "/messages?around=" + messageId + "&limit=50").GET().build())
+				.whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+					c.loadingHistory = false;
+					if (err == null && res.statusCode() == 200)
+						try {
+							store.around(c, JsonParser.parseString(res.body()).getAsJsonArray());
+							done.accept(true);
+							return;
+						} catch (Exception ignored) {
+						}
+					done.accept(false);
+				}));
+	}
+
+	private long lastTyping;
+	private String lastTypingChannel;
+
+	/** Shows "... is typing" to the others (at most every 8 seconds, like Discord). */
+	public void typing(DChannel c) {
+		long now = System.currentTimeMillis();
+		if (token == null || (c.id.equals(lastTypingChannel) && now - lastTyping < 8000))
+			return;
+		lastTyping = now;
+		lastTypingChannel = c.id;
+		act(jsonRequest("POST", "/channels/" + c.id + "/typing", null), null);
+	}
+
+	/** Typing indicators for a server channel come only once you've opened it (same request as the member list). */
+	public void watchChannel(DGuild g, DChannel c) {
+		g.memberListChannel = null; // this list isn't shown (the member panel asks for its own)
+		g.memberList.clear();
+		JsonObject d = new JsonObject();
+		d.addProperty("guild_id", g.id);
+		d.addProperty("typing", true);
+		d.addProperty("activities", false);
+		d.addProperty("threads", false);
+		JsonObject channels = new JsonObject();
+		JsonArray ranges = new JsonArray(), range = new JsonArray();
+		range.add(0);
+		range.add(99);
+		ranges.add(range);
+		channels.add(c.id, ranges);
+		d.add("channels", channels);
+		gateway(14, d);
+	}
+
+	/** Mutes / unmutes one chat or channel (same setting as in Discord). */
+	public void setChannelMuted(DChannel c, boolean muted, java.util.function.Consumer<String> done) {
+		boolean old = c.muted;
+		c.muted = muted;
+		JsonObject over = new JsonObject(), ch = new JsonObject(), body = new JsonObject();
+		ch.addProperty("muted", muted);
+		over.add(c.id, ch);
+		body.add("channel_overrides", over);
+		act(jsonRequest("PATCH", "/users/@me/guilds/" + (c.isGuild() ? c.guildId : "@me") + "/settings", body.toString()), err -> {
+			if (err != null)
+				c.muted = old;
+			if (done != null)
+				done.accept(err);
+		});
+	}
+
+	/** Reads every ping: all server channels with mentions and all unread DMs / group chats. */
+	public void readAllPings() {
+		JsonArray states = new JsonArray();
+		java.util.List<DChannel> all = new java.util.ArrayList<>(store.channels.values());
+		all.addAll(store.guildChannels.values());
+		for (DChannel c : all)
+			if (c.lastMessageId != null && (c.mentions > 0 || (!c.isGuild() && c.hasUnread()))) {
+				JsonObject st = new JsonObject();
+				st.addProperty("channel_id", c.id);
+				st.addProperty("message_id", c.lastMessageId);
+				st.addProperty("read_state_type", 0);
+				states.add(st);
+				c.lastReadId = c.lastMessageId;
+				c.unread = 0;
+				c.mentions = 0;
+			}
+		store.mentionFeed.clear();
+		if (states.isEmpty() || token == null)
+			return;
+		JsonObject body = new JsonObject();
+		body.add("read_states", states);
+		act(jsonRequest("POST", "/read-states/ack-bulk", body.toString()), null);
 	}
 
 	/** Loads Discord's "recent mentions" list (messages that mention you, newest first). */

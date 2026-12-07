@@ -41,6 +41,19 @@ public final class DGuild {
 	public Member me;
 	/** Bumped when roles / overwrites / your roles change, so cached channel permissions are recalculated. */
 	public int permVersion;
+	/** The server's own emojis (still pictures only - animated ones need Nitro to send). */
+	public record Emoji(String id, String name, boolean animated) {
+		public String url() {
+			return "https://cdn.discordapp.com/emojis/" + id + ".png?size=48";
+		}
+
+		public String code() {
+			return "<" + (animated ? "a" : "") + ":" + name + ":" + id + ">";
+		}
+	}
+
+	public final List<Emoji> emojis = new ArrayList<>();
+
 	/** Who is in which voice channel: user id -> channel id. */
 	public final Map<String, String> voice = new java.util.LinkedHashMap<>();
 
