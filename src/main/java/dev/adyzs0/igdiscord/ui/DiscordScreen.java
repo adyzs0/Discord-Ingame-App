@@ -423,6 +423,7 @@ public final class DiscordScreen extends Screen {
 				"Volume: " + Math.round(cfg.soundVolume * 100) + "%",
 				"Glass blur: " + (cfg.blur ? "on" : "off"),
 				"Menu button: " + (cfg.menuButton ? "on" : "off"),
+				"Server in status: " + (cfg.showServerInStatus ? "on" : "off"),
 		};
 		Runnable[] actions = {
 				() -> cfg.notifications = !cfg.notifications,
@@ -430,6 +431,7 @@ public final class DiscordScreen extends Screen {
 				() -> cfg.soundVolume = cfg.soundVolume >= 0.99f ? 0.1f : Math.min(1f, Math.round(cfg.soundVolume * 10 + 1) / 10f),
 				() -> cfg.blur = !cfg.blur,
 				() -> cfg.menuButton = !cfg.menuButton,
+				() -> cfg.showServerInStatus = !cfg.showServerInStatus,
 		};
 		int w = 0;
 		for (String l : labels)

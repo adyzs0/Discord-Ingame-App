@@ -22,6 +22,11 @@ public final class Config {
 	public boolean blur = true;
 	/** Discord button on the title screen and pause menu. */
 	public boolean menuButton = true;
+	/**
+	 * Your Discord status always says "Playing Minecraft". With this on it also shows the server's name and address
+	 * (or "Singleplayer"). Off by default.
+	 */
+	public boolean showServerInStatus = false;
 	/** Connect when the game starts (otherwise when you first open the chat). */
 	public boolean connectOnStart = true;
 

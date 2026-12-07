@@ -287,7 +287,7 @@ public final class Discord {
 				 "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE",
 				 "CALL_CREATE", "RESUMED", "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE", "GUILD_ROLE_CREATE",
 				 "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_MEMBERS_CHUNK",
-				 "GUILD_MEMBER_LIST_UPDATE" -> true;
+				 "GUILD_MEMBER_LIST_UPDATE", "USER_SETTINGS_UPDATE" -> true;
 			default -> false;
 		};
 	}
@@ -370,6 +370,11 @@ public final class Discord {
 					r.endArray();
 				}
 				case "merged_members" -> mergedMembers = JsonParser.parseReader(r).getAsJsonArray();
+				case "user_settings" -> { // only your status (online / idle / dnd / invisible) is needed
+					JsonElement us = JsonParser.parseReader(r);
+					if (us.isJsonObject() && us.getAsJsonObject().has("status"))
+						presenceStatus = Json.str(us.getAsJsonObject(), "status");
+				}
 				case "user_guild_settings" -> guildSettings = JsonParser.parseReader(r);
 				case "session_id" -> sessionId = r.nextString();
 				case "resume_gateway_url" -> resumeUrl = r.nextString();
@@ -379,6 +384,7 @@ public final class Discord {
 		r.endObject();
 		retries = 0;
 		status = Status.ONLINE;
+		session++; // a new session starts with no "Playing": Presence sends it again
 		JsonObject fu = user;
 		JsonArray fus = users, fpc = privateChannels, fmm = mergedMembers;
 		JsonElement frs = readState, fgs = guildSettings;
@@ -411,6 +417,10 @@ public final class Discord {
 				case "GUILD_MEMBER_UPDATE" -> store.memberUpdate(o);
 				case "GUILD_MEMBERS_CHUNK" -> store.membersChunk(o);
 				case "GUILD_MEMBER_LIST_UPDATE" -> store.memberList(o);
+				case "USER_SETTINGS_UPDATE" -> {
+					if (o.has("status") && !o.get("status").isJsonNull())
+						presenceStatus = Json.str(o, "status");
+				}
 				case "CHANNEL_RECIPIENT_ADD" -> {
 					DChannel c = store.channels.get(Json.str(o, "channel_id"));
 					if (c != null && o.has("user")) {
@@ -626,6 +636,45 @@ public final class Discord {
 		p.addProperty("op", op);
 		p.add("d", d);
 		send(ws, p);
+	}
+
+	/** Your chosen status, kept as it is when "Playing Minecraft" is sent (so invisible stays invisible). */
+	private volatile String presenceStatus = "online";
+	private volatile int session;
+
+	public String presenceStatus() {
+		return presenceStatus;
+	}
+
+	/** Counts READYs, so the game status can be sent again after a fresh connection. */
+	public int session() {
+		return session;
+	}
+
+	/** Shows "Playing Minecraft" on your profile, with optional details / state lines under it. */
+	public void setActivity(String details, String state, long startMs) {
+		JsonObject act = new JsonObject();
+		act.addProperty("name", "Minecraft");
+		act.addProperty("type", 0); // Playing
+		if (details != null && !details.isBlank())
+			act.addProperty("details", cut(details));
+		if (state != null && !state.isBlank())
+			act.addProperty("state", cut(state));
+		JsonObject ts = new JsonObject();
+		ts.addProperty("start", startMs);
+		act.add("timestamps", ts);
+		JsonArray acts = new JsonArray();
+		acts.add(act);
+		JsonObject d = new JsonObject();
+		d.addProperty("status", presenceStatus);
+		d.addProperty("since", 0);
+		d.add("activities", acts);
+		d.addProperty("afk", false);
+		gateway(3, d);
+	}
+
+	private static String cut(String s) {
+		return s.length() > 128 ? s.substring(0, 128) : s;
 	}
 
 	/** Downloads raw bytes (pictures). */

@@ -22,6 +22,8 @@ using Java's built-in networking - no browser, no extra libraries.
 - Discord button on the title screen and pause menu (left of the top button), besides the U key.
 - Dark glass look (blurred game behind it; turn the blur off on a weak PC).
 - Incoming calls show a pop-up - calls themselves aren't supported (see below).
+- Your Discord status shows **Playing Minecraft**. Turn on **Server in status** in Settings to also show the
+  server's name and address (or "Singleplayer"). The server's picture can't be shown (see below).
 - Server messages only pop up when they mention you. Voice channels, forums and threads aren't shown.
 
 ## Login
@@ -32,5 +34,6 @@ Paste your Discord token once. It's saved in `config/igdiscord/token.dat`, locke
 ## Note
 
 Using an unofficial app with your account is against Discord's terms, so there's a small risk to the account even
-when you only chat normally. Calls aren't supported: since March 2026 Discord only allows calls from apps with its
+when you only chat normally. The server picture isn't in your status because Discord only shows status pictures
+that belong to a registered Discord app. Calls aren't supported: since March 2026 Discord only allows calls from apps with its
 end-to-end encryption (DAVE).
