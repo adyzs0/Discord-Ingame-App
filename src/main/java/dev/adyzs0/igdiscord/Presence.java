@@ -42,8 +42,8 @@ public final class Presence {
 		// Pictures need your own Discord app: "minecraft" from its art assets, or the server's icon when it's shown.
 		Config cfg = Config.get();
 		String appId = cfg.statusPicture && cfg.statusAppId != null && cfg.statusAppId.matches("\\d{15,21}") ? cfg.statusAppId : null;
-		String mc = appId == null ? null : minecraftAsset(d, appId); // the "minecraft" picture's id, or null
-		String large = mc, small = null;
+		String mcPic = appId == null ? null : minecraftAsset(d, appId); // the "minecraft" picture's id, or null
+		String large = mcPic, small = null;
 		if (appId != null && state != null) {
 			String icon = ICONS.get(state);
 			if (icon == null && !ICONS.containsKey(state)) {
@@ -56,7 +56,7 @@ public final class Presence {
 			}
 			if (icon != null) {
 				large = icon;
-				small = mc;
+				small = mcPic;
 			}
 		}
 		String key = d.session() + "|" + d.presenceStatus() + "|" + details + "|" + state + "|" + appId + "|" + large + "|" + small;
