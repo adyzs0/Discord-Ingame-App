@@ -287,7 +287,8 @@ public final class Discord {
 				 "CHANNEL_UPDATE", "CHANNEL_DELETE", "CHANNEL_RECIPIENT_ADD", "CHANNEL_RECIPIENT_REMOVE",
 				 "CALL_CREATE", "RESUMED", "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE", "GUILD_ROLE_CREATE",
 				 "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_MEMBERS_CHUNK",
-				 "GUILD_MEMBER_LIST_UPDATE", "USER_SETTINGS_UPDATE" -> true;
+				 "GUILD_MEMBER_LIST_UPDATE", "USER_SETTINGS_UPDATE", "RELATIONSHIP_ADD", "RELATIONSHIP_UPDATE",
+				 "RELATIONSHIP_REMOVE", "PRESENCE_UPDATE", "VOICE_STATE_UPDATE" -> true;
 			default -> false;
 		};
 	}
@@ -339,7 +340,7 @@ public final class Discord {
 	}
 
 	/** Parts of a server object the chat never uses (dropped right away to save memory). */
-	private static final String[] HEAVY = {"emojis", "stickers", "presences", "voice_states", "threads",
+	private static final String[] HEAVY = {"emojis", "stickers", "presences", "threads",
 			"activity_instances", "guild_scheduled_events", "stage_instances", "embedded_activities", "soundboard_sounds"};
 
 	private static JsonObject slimGuild(JsonObject g) {
@@ -350,8 +351,8 @@ public final class Discord {
 
 	private void ready(JsonReader r) throws java.io.IOException {
 		JsonObject user = null;
-		JsonArray users = null, privateChannels = null, mergedMembers = null;
-		JsonElement readState = null, guildSettings = null;
+		JsonArray users = null, privateChannels = null, mergedMembers = null, relationships = null, folders = null;
+		JsonElement readState = null, guildSettings = null, presences = null;
 		java.util.List<JsonObject> guilds = new java.util.ArrayList<>();
 		r.beginObject();
 		while (r.hasNext()) {
@@ -370,10 +371,18 @@ public final class Discord {
 					r.endArray();
 				}
 				case "merged_members" -> mergedMembers = JsonParser.parseReader(r).getAsJsonArray();
-				case "user_settings" -> { // only your status (online / idle / dnd / invisible) is needed
+				case "user_settings" -> { // your status (online / idle / dnd / invisible) and server folders
 					JsonElement us = JsonParser.parseReader(r);
 					if (us.isJsonObject() && us.getAsJsonObject().has("status"))
 						presenceStatus = Json.str(us.getAsJsonObject(), "status");
+					if (us.isJsonObject() && us.getAsJsonObject().has("guild_folders") && us.getAsJsonObject().get("guild_folders").isJsonArray())
+						folders = us.getAsJsonObject().getAsJsonArray("guild_folders");
+				}
+				case "relationships" -> relationships = JsonParser.parseReader(r).getAsJsonArray();
+				case "presences", "merged_presences" -> {
+					JsonElement p = JsonParser.parseReader(r);
+					if (presences == null || p.isJsonObject())
+						presences = p;
 				}
 				case "user_guild_settings" -> guildSettings = JsonParser.parseReader(r);
 				case "session_id" -> sessionId = r.nextString();
@@ -386,9 +395,14 @@ public final class Discord {
 		status = Status.ONLINE;
 		session++; // a new session starts with no "Playing": Presence sends it again
 		JsonObject fu = user;
-		JsonArray fus = users, fpc = privateChannels, fmm = mergedMembers;
-		JsonElement frs = readState, fgs = guildSettings;
-		MinecraftClient.getInstance().execute(() -> store.ready(fu, fus, fpc, frs, guilds, fmm, fgs));
+		JsonArray fus = users, fpc = privateChannels, fmm = mergedMembers, frel = relationships, ffo = folders;
+		JsonElement frs = readState, fgs = guildSettings, fpr = presences;
+		MinecraftClient.getInstance().execute(() -> {
+			store.ready(fu, fus, fpc, frs, guilds, fmm, fgs);
+			store.folders(ffo);
+			store.relationships(frel);
+			store.presences(fpr);
+		});
 	}
 
 	private void dispatch(String t, JsonElement d) {
@@ -420,7 +434,13 @@ public final class Discord {
 				case "USER_SETTINGS_UPDATE" -> {
 					if (o.has("status") && !o.get("status").isJsonNull())
 						presenceStatus = Json.str(o, "status");
+					if (o.has("guild_folders") && o.get("guild_folders").isJsonArray())
+						store.folders(o.getAsJsonArray("guild_folders"));
 				}
+				case "RELATIONSHIP_ADD", "RELATIONSHIP_UPDATE" -> store.relationshipAdd(o);
+				case "RELATIONSHIP_REMOVE" -> store.relationshipRemove(o);
+				case "PRESENCE_UPDATE" -> store.presence(o);
+				case "VOICE_STATE_UPDATE" -> store.voiceState(o);
 				case "CHANNEL_RECIPIENT_ADD" -> {
 					DChannel c = store.channels.get(Json.str(o, "channel_id"));
 					if (c != null && o.has("user")) {
@@ -503,6 +523,11 @@ public final class Discord {
 
 	/** Sends a message (and optionally one picture). Shows a "sending" copy right away. */
 	public void send(DChannel c, String content, byte[] image, String filename) {
+		send(c, content, image, filename, null, true);
+	}
+
+	/** Same, as a reply to {@code replyTo} (pinging its author or not). */
+	public void send(DChannel c, String content, byte[] image, String filename, DMessage replyTo, boolean pingReply) {
 		if (token == null || ((content == null || content.isBlank()) && image == null))
 			return;
 		String nonce = Json.nonce();
@@ -519,6 +544,25 @@ public final class Discord {
 		payload.addProperty("content", local.content);
 		payload.addProperty("nonce", nonce);
 		payload.addProperty("tts", false);
+		if (replyTo != null && replyTo.id != null) {
+			JsonObject ref = new JsonObject();
+			ref.addProperty("message_id", replyTo.id);
+			ref.addProperty("channel_id", c.id);
+			if (c.guildId != null)
+				ref.addProperty("guild_id", c.guildId);
+			ref.addProperty("fail_if_not_exists", false);
+			payload.add("message_reference", ref);
+			JsonObject allowed = new JsonObject();
+			JsonArray parse = new JsonArray();
+			parse.add("users");
+			parse.add("roles");
+			parse.add("everyone");
+			allowed.add("parse", parse);
+			allowed.addProperty("replied_user", pingReply);
+			payload.add("allowed_mentions", allowed);
+			local.replyAuthor = replyTo.author;
+			local.replyText = replyTo.content.isEmpty() ? "(picture or file)" : replyTo.content.replace('\n', ' ');
+		}
 		HttpRequest req;
 		if (image == null) {
 			req = request("/channels/" + c.id + "/messages")
@@ -574,6 +618,148 @@ public final class Discord {
 		call(request("/channels/" + c.id + "/messages/" + c.lastMessageId + "/ack")
 				.header("Content-Type", "application/json")
 				.POST(HttpRequest.BodyPublishers.ofString("{\"token\":null}")).build());
+	}
+
+	// ---------------------------------------------------------------- message actions, friends, profiles
+
+	private HttpRequest jsonRequest(String method, String path, String body) {
+		return request(path).header("Content-Type", "application/json")
+				.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body)).build();
+	}
+
+	/** Runs {@code done} on the game thread with null on success, or a short reason. */
+	private void act(HttpRequest req, java.util.function.Consumer<String> done) {
+		call(req).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (done == null)
+				return;
+			if (err != null)
+				done.accept("Can't reach Discord");
+			else if (res.statusCode() >= 300)
+				done.accept(res.body() != null && res.body().contains("captcha") ? "Discord wants a captcha - do this one in the Discord app" : reason(res));
+			else
+				done.accept(null);
+		}));
+	}
+
+	/** Changes the text of your message. */
+	public void edit(DChannel c, DMessage m, String content, java.util.function.Consumer<String> done) {
+		if (token == null || m.id == null)
+			return;
+		JsonObject body = new JsonObject();
+		body.addProperty("content", content);
+		String old = m.content;
+		m.content = content; // shown right away; Discord's MESSAGE_UPDATE confirms it
+		act(jsonRequest("PATCH", "/channels/" + c.id + "/messages/" + m.id, body.toString()), err -> {
+			if (err != null)
+				m.content = old;
+			if (done != null)
+				done.accept(err);
+		});
+	}
+
+	/** Deletes a message (yours, or anyone's if you can manage messages in that server). */
+	public void delete(DChannel c, DMessage m, java.util.function.Consumer<String> done) {
+		if (token == null || m.id == null)
+			return;
+		act(jsonRequest("DELETE", "/channels/" + c.id + "/messages/" + m.id, null), err -> {
+			if (err == null)
+				c.messages.remove(m);
+			if (done != null)
+				done.accept(err);
+		});
+	}
+
+	/** Marks the chat unread from {@code m} on (like Discord's "Mark Unread"). */
+	public void markUnread(DChannel c, DMessage m) {
+		if (token == null || m.id == null)
+			return;
+		int i = c.messages.indexOf(m);
+		String before = i > 0 && c.messages.get(i - 1).id != null ? c.messages.get(i - 1).id
+				: Long.toUnsignedString(Json.snowflake(m.id) - 1);
+		c.lastReadId = before;
+		c.unread = Math.max(1, c.messages.size() - Math.max(0, i));
+		JsonObject body = new JsonObject();
+		body.addProperty("manual", true);
+		body.addProperty("mention_count", c.isGuild() ? 0 : c.unread);
+		act(jsonRequest("POST", "/channels/" + c.id + "/messages/" + before + "/ack", body.toString()), null);
+	}
+
+	/** Opens (or creates) your DM with someone. */
+	public void openDm(DUser u, java.util.function.Consumer<DChannel> done) {
+		if (token == null)
+			return;
+		DChannel existing = store.dmWith(u);
+		if (existing != null) {
+			done.accept(existing);
+			return;
+		}
+		JsonObject body = new JsonObject();
+		JsonArray rec = new JsonArray();
+		rec.add(u.id);
+		body.add("recipients", rec);
+		call(jsonRequest("POST", "/users/@me/channels", body.toString())).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			if (err == null && res.statusCode() < 300)
+				try {
+					DChannel c = store.channel(JsonParser.parseString(res.body()).getAsJsonObject());
+					if (c != null)
+						done.accept(c);
+				} catch (Exception ignored) {
+				}
+		}));
+	}
+
+	/** Sends a friend request by username. */
+	public void addFriend(String username, java.util.function.Consumer<String> done) {
+		JsonObject body = new JsonObject();
+		body.addProperty("username", username.trim().replaceFirst("^@", ""));
+		body.add("discriminator", com.google.gson.JsonNull.INSTANCE);
+		act(jsonRequest("POST", "/users/@me/relationships", body.toString()), done);
+	}
+
+	/** Accepts a friend request. */
+	public void acceptFriend(DUser u, java.util.function.Consumer<String> done) {
+		act(jsonRequest("PUT", "/users/@me/relationships/" + u.id, "{}"), done);
+	}
+
+	/** Removes a friend, or declines / cancels a request. */
+	public void removeRelationship(DUser u, java.util.function.Consumer<String> done) {
+		act(jsonRequest("DELETE", "/users/@me/relationships/" + u.id, null), done);
+	}
+
+	/** Bio and pronouns (Discord doesn't send these with the user). */
+	public void loadProfile(DUser u, String guildId) {
+		if (token == null || u.profileLoading || u.profileLoaded)
+			return;
+		u.profileLoading = true;
+		String path = "/users/" + u.id + "/profile?with_mutual_guilds=false&with_mutual_friends=false" + (guildId != null ? "&guild_id=" + guildId : "");
+		call(request(path).GET().build()).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			JsonObject o = null;
+			if (err == null && res.statusCode() == 200)
+				try {
+					o = JsonParser.parseString(res.body()).getAsJsonObject();
+				} catch (Exception ignored) {
+				}
+			store.profile(u, o);
+		}));
+	}
+
+	/** Turns a picture link into one your status can show (through your Discord app): "mp:..." or null. */
+	public void externalAsset(String appId, String url, java.util.function.Consumer<String> done) {
+		JsonObject body = new JsonObject();
+		JsonArray urls = new JsonArray();
+		urls.add(url);
+		body.add("urls", urls);
+		call(jsonRequest("POST", "/applications/" + appId + "/external-assets", body.toString())).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
+			String path = null;
+			if (err == null && res.statusCode() < 300)
+				try {
+					JsonArray arr = JsonParser.parseString(res.body()).getAsJsonArray();
+					if (!arr.isEmpty())
+						path = Json.str(arr.get(0).getAsJsonObject(), "external_asset_path");
+				} catch (Exception ignored) {
+				}
+			done.accept(path == null ? null : "mp:" + path);
+		}));
 	}
 
 	/** Loads Discord's "recent mentions" list (messages that mention you, newest first). */
@@ -653,9 +839,28 @@ public final class Discord {
 
 	/** Shows "Playing Minecraft" on your profile, with optional details / state lines under it. */
 	public void setActivity(String details, String state, long startMs) {
+		setActivity(details, state, startMs, null, null, null);
+	}
+
+	/** With your Discord app's id and pictures (large: "minecraft" or a server icon, small: shown in the corner). */
+	public void setActivity(String details, String state, long startMs, String appId, String largeImage, String smallImage) {
 		JsonObject act = new JsonObject();
 		act.addProperty("name", "Minecraft");
 		act.addProperty("type", 0); // Playing
+		if (appId != null && !appId.isBlank()) {
+			act.addProperty("application_id", appId);
+			JsonObject assets = new JsonObject();
+			if (largeImage != null) {
+				assets.addProperty("large_image", largeImage);
+				assets.addProperty("large_text", details != null ? cut(details) : "Minecraft");
+			}
+			if (smallImage != null) {
+				assets.addProperty("small_image", smallImage);
+				assets.addProperty("small_text", "Minecraft");
+			}
+			if (assets.size() > 0)
+				act.add("assets", assets);
+		}
 		if (details != null && !details.isBlank())
 			act.addProperty("details", cut(details));
 		if (state != null && !state.isBlank())

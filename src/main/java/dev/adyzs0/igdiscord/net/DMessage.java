@@ -31,6 +31,9 @@ public final class DMessage {
 	public final List<Image> images = new ArrayList<>();
 	public final List<File> files = new ArrayList<>();
 
+	/** The message this one replies to (name + short text), if any. */
+	public DUser replyAuthor;
+	public String replyText;
 	/** Local copy shown while sending. */
 	public boolean pending, failed;
 
@@ -43,6 +46,15 @@ public final class DMessage {
 		m.guildId = Json.str(o, "guild_id");
 		if (o.has("author") && o.get("author").isJsonObject())
 			m.author = store.user(o.getAsJsonObject("author"));
+		if (o.has("referenced_message") && o.get("referenced_message").isJsonObject()) {
+			JsonObject ref = o.getAsJsonObject("referenced_message");
+			if (ref.has("author") && ref.get("author").isJsonObject())
+				m.replyAuthor = store.user(ref.getAsJsonObject("author"));
+			String t = Json.str(ref, "content");
+			m.replyText = t == null || t.isEmpty() ? "(picture or file)" : t.replace('\n', ' ');
+		} else if (o.has("message_reference") && m.type == 19) {
+			m.replyText = "(original message was deleted)";
+		}
 		// Remember mentioned people so <@id> shows their name.
 		if (o.has("mentions") && o.get("mentions").isJsonArray())
 			for (JsonElement e : o.getAsJsonArray("mentions"))

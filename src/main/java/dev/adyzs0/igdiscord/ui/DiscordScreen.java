@@ -50,10 +50,18 @@ import java.util.regex.Pattern;
  */
 public final class DiscordScreen extends Screen {
 	// Dark glass: translucent panels over a blurred game, faint light edges, blurple accents.
-	private static final int BG = 0xB4141519, SIDEBAR = 0x50000000, HEADER = 0x38000000, INPUT_BG = 0x48000000,
-			HOVER = 0x16FFFFFF, SELECTED = 0x385865F2, TEXT = 0xFFDBDEE1, MUTED = 0xFF949BA4, WHITE = 0xFFFFFFFF,
-			BLURPLE = 0xFF5865F2, RED = 0xFFF23F43, GREEN = 0xFF23A55A, YELLOW = 0xFFF0B232, BORDER = 0x30FFFFFF,
+	private static final int SIDEBAR = 0x50000000, HEADER = 0x38000000, INPUT_BG = 0x48000000,
+			HOVER = 0x16FFFFFF, TEXT = 0xFFDBDEE1, MUTED = 0xFF949BA4, WHITE = 0xFFFFFFFF,
+			RED = 0xFFF23F43, GREEN = 0xFF23A55A, YELLOW = 0xFFF0B232, BORDER = 0x30FFFFFF,
 			DIVIDER = 0x14FFFFFF, POPUP = 0xEC111215;
+	/** Accent colours you can pick in Settings (first one is Discord's blurple). */
+	static final int[] ACCENTS = {0xFF5865F2, 0xFF23A55A, 0xFFEB459E, 0xFFF0883E, 0xFF1ABC9C, 0xFFED4245, 0xFF9B59B6};
+	static final String[] ACCENT_NAMES = {"Blurple", "Green", "Pink", "Orange", "Teal", "Red", "Purple"};
+	/** Window background strength: Light glass / Glass / Solid. */
+	static final int[] OPACITY = {0x80, 0xB4, 0xEC};
+	static final String[] OPACITY_NAMES = {"Light glass", "Glass", "Solid"};
+	// Set from Settings every frame (accent colour, background strength).
+	private static int BG = 0xB4141519, SELECTED = 0x385865F2, BLURPLE = 0xFF5865F2;
 	private static final int ROW = 24, HEAD = 20, INPUT_H = 22, EMOJI = 9, LINE = 11, RAIL = 28, CH_ROW = 16, MEM_W = 110,
 			RAIL_BG = 0x70000000;
 	private static final Pattern MENTION = Pattern.compile("<@!?(\\d+)>"), ROLE_MENTION = Pattern.compile("<@&(\\d+)>"),
@@ -76,8 +84,38 @@ public final class DiscordScreen extends Screen {
 	private DChannel open;
 	/** Server shown in the sidebar, or null for your DMs. */
 	private DGuild guild;
-	private boolean mentionsOpen, membersOpen, restored;
-	private double listScroll, chatScroll, railScroll, memberScroll, mentionsScroll;
+	/** What the big right part shows: the open chat, your mentions, settings or friends. */
+	private enum Pane {CHAT, MENTIONS, SETTINGS, FRIENDS}
+
+	private Pane pane = Pane.CHAT;
+	// Server search, friends' "Add" box
+	private TextFieldWidget searchField, friendField;
+	private boolean searchOpen;
+	/** Friends tab: 0 online, 1 all, 2 pending, 3 add. */
+	private int friendTab;
+	private String friendMsg;
+	private boolean friendMsgOk;
+	// Message menu (right click or the ... button), editing, replying
+	private record MsgMenu(DMessage m, DChannel c, int x, int y) {
+	}
+
+	private MsgMenu messageMenu;
+	private boolean deleteArmed;
+	private DMessage editing, replyingTo;
+	private boolean replyPing = true;
+	private String savedDraft;
+	private String actionError;
+	private boolean membersOpen, restored;
+	private double listScroll, chatScroll, railScroll, memberScroll, mentionsScroll, paneScroll;
+	// Moving / resizing the window and dragging scroll bars (tracked in render while the button is held).
+	private enum Drag {NONE, MOVE, RESIZE, SCROLL}
+
+	private Drag drag = Drag.NONE;
+	private int dragX, dragY, dragW, dragH;
+	private ScrollRef dragScroll;
+	private double dragScrollStart, dragScrollScale;
+	/** Window position and size this frame. */
+	private int wx0, wy0, wx1, wy1;
 	private long memberListAsked;
 	/** Tooltip for the server column (drawn last, on top). */
 	private String railTip;
@@ -96,16 +134,27 @@ public final class DiscordScreen extends Screen {
 	private Boolean placeholderCanSend;
 	private PastedImage attachment;
 	private String attachmentStatus;
-	private boolean emojiPicker, shotPicker, settingsOpen;
+	private boolean emojiPicker, shotPicker;
 	private DMessage.Image viewingImage;
 	private final List<Btn> buttons = new ArrayList<>();
 	private final Map<DMessage, Layout> layouts = new HashMap<>();
 	private int chatContentHeight;
 
-	private record Btn(int x0, int y0, int x1, int y1, Runnable action) {
+	private record Btn(int x0, int y0, int x1, int y1, Runnable action, Runnable right) {
+		Btn(int x0, int y0, int x1, int y1, Runnable action) {
+			this(x0, y0, x1, y1, action, null);
+		}
+
 		boolean over(double x, double y) {
 			return x >= x0 && x < x1 && y >= y0 && y < y1;
 		}
+	}
+
+	/** A scroll position the scroll bars can read and change. */
+	private interface ScrollRef {
+		double get();
+
+		void set(double v);
 	}
 
 	/** A piece of a laid-out line: text or an emoji picture at x. */
@@ -127,11 +176,41 @@ public final class DiscordScreen extends Screen {
 	// ---------------------------------------------------------------- layout numbers
 
 	private int px0() {
-		return Math.max(8, width / 2 - 280);
+		return wx0;
 	}
 
 	private int px1() {
-		return Math.min(width - 8, width / 2 + 280);
+		return wx1;
+	}
+
+	private static final int MIN_W = 380, MIN_H = 210;
+
+	/** Window rectangle: where you dragged / resized it (saved as a share of the screen), or centred. */
+	private void layoutWindow() {
+		Config cfg = Config.get();
+		int w = cfg.winW > 0 ? Math.round(cfg.winW * width) : 560, h = cfg.winH > 0 ? Math.round(cfg.winH * height) : 300;
+		w = Math.max(Math.min(MIN_W, width - 16), Math.min(w, width - 16));
+		h = Math.max(Math.min(MIN_H, height - 16), Math.min(h, height - 16));
+		int x = cfg.winX >= 0 ? Math.round(cfg.winX * width) : (width - w) / 2;
+		int y = cfg.winY >= 0 ? Math.round(cfg.winY * height) : (height - h) / 2;
+		x = Math.max(4, Math.min(x, width - w - 4));
+		y = Math.max(4, Math.min(y, height - h - 4));
+		wx0 = x;
+		wy0 = y;
+		wx1 = x + w;
+		wy1 = y + h;
+	}
+
+	/** Accent colour and background strength from Settings. */
+	private static void applyTheme() {
+		Config cfg = Config.get();
+		BLURPLE = ACCENTS[Math.floorMod(cfg.accent, ACCENTS.length)];
+		SELECTED = 0x38000000 | (BLURPLE & 0xFFFFFF);
+		BG = (OPACITY[Math.floorMod(cfg.opacity, OPACITY.length)] << 24) | 0x141519;
+	}
+
+	private boolean chatShown() {
+		return pane == Pane.CHAT;
 	}
 
 	private int railX1() {
@@ -139,11 +218,11 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private int py0() {
-		return Math.max(8, height / 2 - 150);
+		return wy0;
 	}
 
 	private int py1() {
-		return Math.min(height - 8, height / 2 + 150);
+		return wy1;
 	}
 
 	private int sideW() {
@@ -156,7 +235,7 @@ public final class DiscordScreen extends Screen {
 
 	/** Member list showing on the right? */
 	private boolean membersVisible() {
-		return membersOpen && !mentionsOpen && open != null && (open.isGroup() || open.isGuild());
+		return membersOpen && chatShown() && open != null && (open.isGroup() || open.isGuild());
 	}
 
 	/** Right edge of the chat (left edge of the member list when it's open). */
@@ -182,7 +261,7 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private int msgBottom() {
-		return inputY() - (attachment != null || attachmentStatus != null ? 44 : 4);
+		return inputY() - (attachment != null || attachmentStatus != null ? 44 : 4) - (editing != null || replyingTo != null ? 14 : 0);
 	}
 
 	private boolean loggedIn() {
@@ -191,6 +270,8 @@ public final class DiscordScreen extends Screen {
 
 	@Override
 	protected void init() {
+		applyTheme();
+		layoutWindow();
 		// Not connected yet (Connect On Start off, or it was just installed): use the saved token.
 		if (!discord.hasToken() && discord.status() != Discord.Status.BAD_TOKEN) {
 			String saved = TokenStore.load();
@@ -210,6 +291,19 @@ public final class DiscordScreen extends Screen {
 		// Show dots instead of the token.
 		tokenField.addFormatter((s, first) -> OrderedText.styledForwardsVisitedString("•".repeat(s.length()), Style.EMPTY));
 		addDrawableChild(tokenField);
+		String oldSearch = searchField == null ? "" : searchField.getText(), oldFriend = friendField == null ? "" : friendField.getText();
+		searchField = new TextFieldWidget(textRenderer, 0, 0, 180, 10, Text.empty());
+		searchField.setMaxLength(100);
+		searchField.setDrawsBackground(false);
+		searchField.setPlaceholder(Text.literal("Find a server"));
+		searchField.setText(oldSearch);
+		addDrawableChild(searchField);
+		friendField = new TextFieldWidget(textRenderer, 0, 0, 180, 10, Text.empty());
+		friendField.setMaxLength(40);
+		friendField.setDrawsBackground(false);
+		friendField.setPlaceholder(Text.literal("Their username"));
+		friendField.setText(oldFriend);
+		addDrawableChild(friendField);
 		if (!restored) { // bring back the server / chat you had open last time
 			restored = true;
 			membersOpen = navMembersOpen;
@@ -219,17 +313,20 @@ public final class DiscordScreen extends Screen {
 				openChat(last);
 		}
 		updateFocus();
-		if (open != null && !mentionsOpen)
+		if (open != null && chatShown())
 			store.viewing = open.id;
 	}
 
 	private void updateFocus() {
 		boolean login = !loggedIn();
-		input.visible = !login && open != null && !mentionsOpen;
+		input.visible = !login && open != null && chatShown();
 		input.active = input.visible;
 		tokenField.visible = login;
 		tokenField.active = login;
-		setFocused(login ? tokenField : input);
+		boolean friendsAdd = !login && pane == Pane.FRIENDS && friendTab == 3;
+		friendField.visible = friendField.active = friendsAdd;
+		searchField.visible = searchField.active = !login && searchOpen;
+		setFocused(login ? tokenField : searchOpen ? searchField : friendsAdd ? friendField : input);
 	}
 
 	@Override
@@ -263,9 +360,13 @@ public final class DiscordScreen extends Screen {
 	@Override
 	public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
 		buttons.clear();
+		applyTheme();
+		layoutWindow();
+		trackDrag(mouseX, mouseY);
 		boolean login = !loggedIn();
 		railTip = null;
-		if (tokenField.visible != login || input.visible != (!login && open != null && !mentionsOpen))
+		if (tokenField.visible != login || input.visible != (!login && open != null && chatShown())
+				|| searchField.visible != (!login && searchOpen) || friendField.visible != (!login && pane == Pane.FRIENDS && friendTab == 3))
 			updateFocus();
 		if (!login) {
 			// The message box follows the chat's width (the member list can take the right side).
@@ -279,14 +380,20 @@ public final class DiscordScreen extends Screen {
 				input.setPlaceholder(Text.literal(canSend ? "Message" : "You can't send messages here"));
 			}
 			updateSuggestions();
+			input.setY(inputY() + 7);
 		}
 		if (login)
 			renderLogin(ctx, mouseX, mouseY);
-		else
+		else {
 			renderChat(ctx, mouseX, mouseY);
+			if (searchOpen)
+				renderSearch(ctx, mouseX, mouseY);
+		}
 		super.render(ctx, mouseX, mouseY, delta);
 		if (!login) {
 			renderRailTip(ctx);
+			if (messageMenu != null)
+				renderMessageMenu(ctx, mouseX, mouseY);
 			if (profileUser != null)
 				renderProfile(ctx, mouseX, mouseY);
 		}
@@ -354,13 +461,13 @@ public final class DiscordScreen extends Screen {
 		int fy = y1 - 16;
 		ctx.fill(rx1 + 1, fy, sx1, y1 - 1, HEADER);
 		ctx.fill(rx1 + 1, fy, sx1, fy + 1, DIVIDER);
-		smallButton(ctx, rx1 + 4, fy + 3, "Settings", mouseX, mouseY, () -> settingsOpen = !settingsOpen);
+		smallButton(ctx, rx1 + 4, fy + 3, "Settings", mouseX, mouseY, () -> setPane(pane == Pane.SETTINGS ? Pane.CHAT : Pane.SETTINGS));
 		smallButton(ctx, sx1 - 4 - textRenderer.getWidth("Log out") - 6, fy + 3, "Log out", mouseX, mouseY, () -> {
 			TokenStore.delete();
 			discord.logout();
 			open = null;
 			guild = null;
-			mentionsOpen = false;
+			pane = Pane.CHAT;
 			profileUser = null;
 			navGuildId = navOpenId = navLastDmId = null;
 			updateFocus();
@@ -368,19 +475,33 @@ public final class DiscordScreen extends Screen {
 
 		// Chat header
 		ctx.fill(sx1 + 1, y0 + HEAD - 1, x1 - 1, y0 + HEAD, DIVIDER);
-		if (mentionsOpen) {
-			ctx.drawText(textRenderer, "@ Mentions", sx1 + 8, y0 + 6, WHITE, false);
-			smallButton(ctx, x1 - 6 - textRenderer.getWidth("Refresh") - 6, y0 + 4, "Refresh", mouseX, mouseY, discord::loadMentions);
-			renderMentions(ctx, mouseX, mouseY, sx1, y0 + HEAD, x1, y1);
-			if (settingsOpen)
-				renderSettings(ctx, mouseX, mouseY, rx1, fy);
-			return;
+		switch (pane) {
+			case MENTIONS -> {
+				ctx.drawText(textRenderer, "@ Mentions", sx1 + 8, y0 + 6, WHITE, false);
+				smallButton(ctx, x1 - 6 - textRenderer.getWidth("Refresh") - 6, y0 + 4, "Refresh", mouseX, mouseY, discord::loadMentions);
+				renderMentions(ctx, mouseX, mouseY, sx1, y0 + HEAD, x1, y1);
+				renderResizeGrip(ctx);
+				return;
+			}
+			case SETTINGS -> {
+				ctx.drawText(textRenderer, "Settings", sx1 + 8, y0 + 6, WHITE, false);
+				renderSettingsPage(ctx, mouseX, mouseY, sx1, y0 + HEAD, x1, y1);
+				renderResizeGrip(ctx);
+				return;
+			}
+			case FRIENDS -> {
+				renderFriends(ctx, mouseX, mouseY, sx1, y0, x1, y1);
+				renderResizeGrip(ctx);
+				return;
+			}
+			default -> {
+			}
 		}
 		if (open == null) {
 			String hint = store.me == null ? "Loading your chats..." : guild != null ? "Pick a channel on the left" : "Pick a chat on the left";
 			center(ctx, hint, (sx1 + x1) / 2, (y0 + y1) / 2 - 4, MUTED);
-			if (settingsOpen)
-				renderSettings(ctx, mouseX, mouseY, rx1, fy);
+			ctx.drawText(textRenderer, "Drag this bar to move the window", sx1 + 8, y0 + 6, 0xFF6D6F78, false);
+			renderResizeGrip(ctx);
 			return;
 		}
 		int titleMax = x1 - sx1 - 12;
@@ -392,10 +513,15 @@ public final class DiscordScreen extends Screen {
 				outline(ctx, bx, y0 + 4, bx + bw, y0 + 15, BLURPLE);
 			titleMax = bx - sx1 - 14;
 		}
-		String title = (open.isGroup() || open.isGuild() ? "# " : "@ ") + open.title();
+		String title = (open.isVoice() ? "♪ " : open.isGroup() || open.isGuild() ? "# " : "@ ") + open.title();
 		String shown = textRenderer.trimToWidth(title, titleMax);
 		ctx.drawText(textRenderer, shown, sx1 + 8, y0 + 6, WHITE, false);
-		if (open.isGuild() && open.topic != null && !open.topic.isBlank()) {
+		if (open.isVoice() && guildOf(open) != null) {
+			int n = guildOf(open).inVoice(open, store.users).size();
+			int tx = sx1 + 8 + textRenderer.getWidth(shown) + 8, room = sx1 + 8 + titleMax - tx;
+			if (room > 20)
+				ctx.drawText(textRenderer, textRenderer.trimToWidth(n + " in voice - join the call from the Discord app", room), tx, y0 + 6, 0xFF80848E, false);
+		} else if (open.isGuild() && open.topic != null && !open.topic.isBlank()) {
 			int tx = sx1 + 8 + textRenderer.getWidth(shown) + 8, room = sx1 + 8 + titleMax - tx;
 			if (room > 20)
 				ctx.drawText(textRenderer, textRenderer.trimToWidth(open.topic.replace('\n', ' '), room), tx, y0 + 6, 0xFF80848E, false);
@@ -410,92 +536,423 @@ public final class DiscordScreen extends Screen {
 		if (shotPicker)
 			renderShotPicker(ctx, mouseX, mouseY, sx1);
 		renderSuggestions(ctx, mouseX, mouseY, sx1);
-		if (settingsOpen)
-			renderSettings(ctx, mouseX, mouseY, rx1, fy);
+		renderResizeGrip(ctx);
 	}
 
-	/** Little settings card above the footer: pop-ups, sound, blur, menu button. */
-	private void renderSettings(DrawContext ctx, int mouseX, int mouseY, int x0, int footerY) {
+	// ---------------------------------------------------------------- window: move, resize, scroll bars
+
+	/** While the mouse button is held: move / resize the window or drag a scroll bar. */
+	private void trackDrag(int mx, int my) {
+		if (drag == Drag.NONE || client == null)
+			return;
+		long handle = client.getWindow().getHandle();
 		Config cfg = Config.get();
-		String[] labels = {
-				"Pop-ups: " + (cfg.notifications ? "on" : "off"),
-				"Sound: " + (cfg.sound ? "on" : "off"),
-				"Volume: " + Math.round(cfg.soundVolume * 100) + "%",
-				"Glass blur: " + (cfg.blur ? "on" : "off"),
-				"Menu button: " + (cfg.menuButton ? "on" : "off"),
-				"Server in status: " + (cfg.showServerInStatus ? "on" : "off"),
-		};
-		Runnable[] actions = {
-				() -> cfg.notifications = !cfg.notifications,
-				() -> cfg.sound = !cfg.sound,
-				() -> cfg.soundVolume = cfg.soundVolume >= 0.99f ? 0.1f : Math.min(1f, Math.round(cfg.soundVolume * 10 + 1) / 10f),
-				() -> cfg.blur = !cfg.blur,
-				() -> cfg.menuButton = !cfg.menuButton,
-				() -> cfg.showServerInStatus = !cfg.showServerInStatus,
-		};
-		int w = 0;
-		for (String l : labels)
-			w = Math.max(w, textRenderer.getWidth(l));
-		w += 16;
-		int h = labels.length * 13 + 8, bx = x0 + 4, by1 = footerY - 2, by0 = by1 - h;
-		Glass.panel(ctx, bx, by0, bx + w, by1, POPUP);
-		Glass.edge(ctx, bx, by0, bx + w, by1, BORDER);
-		for (int i = 0; i < labels.length; i++) {
-			int ry = by0 + 4 + i * 13;
-			boolean over = mouseX >= bx && mouseX < bx + w && mouseY >= ry && mouseY < ry + 13;
-			if (over)
-				ctx.fill(bx + 2, ry, bx + w - 2, ry + 13, HOVER);
-			ctx.drawText(textRenderer, labels[i], bx + 8, ry + 3, over ? WHITE : TEXT, false);
-			Runnable a = actions[i];
-			buttons.add(new Btn(bx, ry, bx + w, ry + 13, () -> {
-				a.run();
+		if (GLFW.glfwGetMouseButton(handle, GLFW.GLFW_MOUSE_BUTTON_LEFT) != GLFW.GLFW_PRESS) {
+			if (drag != Drag.SCROLL)
 				cfg.save();
-				if (a == actions[1] && cfg.sound || a == actions[2])
-					Chime.preview();
-			}));
+			drag = Drag.NONE;
+			dragScroll = null;
+			return;
 		}
+		switch (drag) {
+			case MOVE -> {
+				cfg.winW = (float) (wx1 - wx0) / width;
+				cfg.winH = (float) (wy1 - wy0) / height;
+				cfg.winX = (float) (mx - dragX) / width;
+				cfg.winY = (float) (my - dragY) / height;
+			}
+			case RESIZE -> {
+				cfg.winX = (float) wx0 / width;
+				cfg.winY = (float) wy0 / height;
+				cfg.winW = (float) Math.max(MIN_W, dragW + mx - dragX) / width;
+				cfg.winH = (float) Math.max(MIN_H, dragH + my - dragY) / height;
+			}
+			case SCROLL -> {
+				if (dragScroll != null)
+					dragScroll.set(dragScrollStart + (my - dragY) * dragScrollScale);
+			}
+			default -> {
+			}
+		}
+		layoutWindow();
+	}
+
+	private void renderResizeGrip(DrawContext ctx) {
+		int c = drag == Drag.RESIZE ? BLURPLE : 0x80FFFFFF;
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j <= i; j++)
+				ctx.fill(wx1 - 3 - j * 2, wy1 - 3 - (i - j) * 2, wx1 - 2 - j * 2, wy1 - 2 - (i - j) * 2, c);
+	}
+
+	/**
+	 * Scroll bar with arrow buttons on the right edge of an area (for when the mouse wheel isn't an option). Drag the
+	 * thumb, click the track to jump, or click the arrows. {@code inverted}: 0 means "at the bottom" (the chat).
+	 */
+	private void scrollbar(DrawContext ctx, int mx, int my, int x1, int top, int bottom, int total, ScrollRef ref, boolean inverted) {
+		int view = bottom - top;
+		if (total <= view || view < 30)
+			return;
+		double max = total - view;
+		double pos = inverted ? max - ref.get() : ref.get();
+		int bx0 = x1 - 7, arrow = 8, trackTop = top + arrow + 1, trackBottom = bottom - arrow - 1, trackH = trackBottom - trackTop;
+		int thumbH = Math.max(10, (int) ((long) trackH * view / total));
+		int thumbY = trackTop + (int) ((trackH - thumbH) * Math.max(0, Math.min(1, pos / max)));
+		ctx.fill(bx0, top, x1 - 1, bottom, 0x30000000);
+		boolean thumbOver = mx >= bx0 && mx < x1 && my >= thumbY && my < thumbY + thumbH;
+		ctx.fill(bx0 + 2, thumbY, x1 - 3, thumbY + thumbH, thumbOver || (drag == Drag.SCROLL && dragScroll == ref) ? WHITE : 0x90FFFFFF);
+		double step = Math.max(LINE * 3, view * 0.6);
+		java.util.function.DoubleConsumer setPos = p -> {
+			double c = Math.max(0, Math.min(max, p));
+			ref.set(inverted ? max - c : c);
+		};
+		boolean upOver = mx >= bx0 && mx < x1 && my >= top && my < top + arrow;
+		boolean downOver = mx >= bx0 && mx < x1 && my >= bottom - arrow && my < bottom;
+		ctx.fill(bx0, top, x1 - 1, top + arrow, upOver ? 0x60FFFFFF : 0x30FFFFFF);
+		ctx.fill(bx0, bottom - arrow, x1 - 1, bottom, downOver ? 0x60FFFFFF : 0x30FFFFFF);
+		center(ctx, "▴", bx0 + 3, top, WHITE);
+		center(ctx, "▾", bx0 + 3, bottom - arrow, WHITE);
+		buttons.add(new Btn(bx0, top, x1, top + arrow, () -> setPos.accept(pos - step)));
+		buttons.add(new Btn(bx0, bottom - arrow, x1, bottom, () -> setPos.accept(pos + step)));
+		int fmy = my;
+		buttons.add(new Btn(bx0, trackTop, x1, trackBottom, () -> {
+			if (fmy >= thumbY && fmy < thumbY + thumbH) {
+				drag = Drag.SCROLL;
+				dragScroll = ref;
+				dragY = fmy;
+				dragScrollStart = ref.get();
+				double perPixel = max / Math.max(1, trackH - thumbH);
+				dragScrollScale = inverted ? -perPixel : perPixel;
+			} else {
+				setPos.accept(pos + (fmy < thumbY ? -view : view));
+			}
+		}));
+	}
+
+	// ---------------------------------------------------------------- settings page
+
+	private void renderSettingsPage(DrawContext ctx, int mx, int my, int x0, int top, int x1, int bottom) {
+		Config cfg = Config.get();
+		int left = x0 + 12, right = x1 - 14;
+		ctx.enableScissor(x0, top, x1, bottom);
+		int[] y = {top + 8 - (int) paneScroll};
+		java.util.function.Consumer<String> section = name -> {
+			y[0] += 4;
+			ctx.drawText(textRenderer, name, left, y[0], 0xFF80848E, false);
+			ctx.fill(left, y[0] + 10, right, y[0] + 11, DIVIDER);
+			y[0] += 16;
+		};
+		section.accept("NOTIFICATIONS");
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Pop-ups when a message arrives", cfg.notifications, () -> cfg.notifications = !cfg.notifications);
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Sound", cfg.sound, () -> {
+			cfg.sound = !cfg.sound;
+			if (cfg.sound)
+				Chime.preview();
+		});
+		ctx.drawText(textRenderer, "Volume", left, y[0] + 2, TEXT, false);
+		String vol = Math.round(cfg.soundVolume * 100) + "%";
+		int vx = right - 50;
+		smallButton(ctx, vx, y[0], "-", mx, my, () -> {
+			cfg.soundVolume = Math.max(0.1f, Math.round(cfg.soundVolume * 10 - 1) / 10f);
+			cfg.save();
+			Chime.preview();
+		});
+		center(ctx, vol, vx + 25, y[0] + 2, WHITE);
+		smallButton(ctx, right - 9, y[0], "+", mx, my, () -> {
+			cfg.soundVolume = Math.min(1f, Math.round(cfg.soundVolume * 10 + 1) / 10f);
+			cfg.save();
+			Chime.preview();
+		});
+		y[0] += 16;
+
+		section.accept("LOOK");
+		ctx.drawText(textRenderer, "Accent colour", left, y[0] + 2, TEXT, false);
+		for (int i = ACCENTS.length - 1, sx = right - 10; i >= 0; i--, sx -= 13) {
+			int idx = i;
+			boolean over = mx >= sx && mx < sx + 10 && my >= y[0] && my < y[0] + 10 && my >= top && my < bottom;
+			ctx.fill(sx, y[0], sx + 10, y[0] + 10, ACCENTS[i]);
+			if (Math.floorMod(cfg.accent, ACCENTS.length) == i || over)
+				Glass.edge(ctx, sx - 1, y[0] - 1, sx + 11, y[0] + 11, WHITE);
+			if (over) {
+				railTip = ACCENT_NAMES[i];
+				railTipY = -1000; // shown via the hover outline only
+				buttons.add(new Btn(sx, y[0], sx + 10, y[0] + 10, () -> {
+					cfg.accent = idx;
+					cfg.save();
+				}));
+			}
+		}
+		y[0] += 16;
+		ctx.drawText(textRenderer, "Background", left, y[0] + 2, TEXT, false);
+		for (int i = OPACITY_NAMES.length - 1, bx = right; i >= 0; i--) {
+			String label = OPACITY_NAMES[i];
+			bx -= textRenderer.getWidth(label) + 6;
+			int idx = i;
+			smallButton(ctx, bx, y[0], label, mx, my, () -> {
+				cfg.opacity = idx;
+				cfg.save();
+			});
+			if (Math.floorMod(cfg.opacity, OPACITY.length) == i)
+				Glass.edge(ctx, bx, y[0], bx + textRenderer.getWidth(label) + 6, y[0] + 11, BLURPLE);
+			bx -= 4;
+		}
+		y[0] += 16;
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Blur the game behind the window", cfg.blur, () -> cfg.blur = !cfg.blur);
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Discord button in the menus", cfg.menuButton, () -> cfg.menuButton = !cfg.menuButton);
+
+		section.accept("WINDOW");
+		ctx.drawText(textRenderer, textRenderer.trimToWidth("Drag the top bar to move it, the bottom-right corner to resize.", right - left), left, y[0] + 2, MUTED, false);
+		y[0] += 14;
+		smallButton(ctx, left, y[0], "Reset size and position", mx, my, () -> {
+			cfg.winX = cfg.winY = cfg.winW = cfg.winH = -1;
+			cfg.save();
+		});
+		y[0] += 18;
+
+		section.accept("DISCORD STATUS");
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Show server name and address", cfg.showServerInStatus, () -> cfg.showServerInStatus = !cfg.showServerInStatus);
+		toggleRow(ctx, mx, my, left, right, y, top, bottom, "Status picture", cfg.statusPicture, () -> cfg.statusPicture = !cfg.statusPicture);
+		String id = cfg.statusAppId == null || cfg.statusAppId.isBlank() ? "not set" : cfg.statusAppId;
+		ctx.drawText(textRenderer, "App ID: ", left, y[0] + 2, TEXT, false);
+		ctx.drawText(textRenderer, textRenderer.trimToWidth(id, right - left - 110), left + textRenderer.getWidth("App ID: "), y[0] + 2, MUTED, false);
+		smallButton(ctx, right - 76, y[0], "Paste", mx, my, () -> {
+			String clip = client.keyboard.getClipboard().trim();
+			if (clip.matches("\\d{15,21}")) {
+				cfg.statusAppId = clip;
+				cfg.save();
+			}
+		});
+		smallButton(ctx, right - 33, y[0], "Clear", mx, my, () -> {
+			cfg.statusAppId = "";
+			cfg.save();
+		});
+		y[0] += 15;
+		for (OrderedText line : textRenderer.wrapLines(Text.literal("The picture is the one named \"minecraft\" in your app's Rich Presence art assets. With the server shown, its icon is used instead."), right - left)) {
+			ctx.drawText(textRenderer, line, left, y[0], 0xFF6D6F78, false);
+			y[0] += LINE;
+		}
+		y[0] += 6;
+
+		section.accept("ACCOUNT");
+		smallButton(ctx, left, y[0], "Log out", mx, my, () -> {
+			TokenStore.delete();
+			discord.logout();
+			open = null;
+			guild = null;
+			pane = Pane.CHAT;
+			navGuildId = navOpenId = navLastDmId = null;
+			updateFocus();
+		});
+		y[0] += 20;
+		ctx.disableScissor();
+		int total = y[0] + (int) paneScroll - top;
+		paneScroll = Math.max(0, Math.min(paneScroll, Math.max(0, total - (bottom - top))));
+		scrollbar(ctx, mx, my, x1, top, bottom, total, paneRef, false);
+	}
+
+	private final ScrollRef paneRef = new ScrollRef() {
+		public double get() {
+			return paneScroll;
+		}
+
+		public void set(double v) {
+			paneScroll = v;
+		}
+	};
+
+	/** "Label ........ [switch]" that saves the setting when clicked. */
+	private void toggleRow(DrawContext ctx, int mx, int my, int left, int right, int[] y, int top, int bottom, String label, boolean on, Runnable flip) {
+		boolean over = mx >= left && mx < right && my >= y[0] - 2 && my < y[0] + 12 && my >= top && my < bottom;
+		if (over)
+			ctx.fill(left - 4, y[0] - 2, right + 2, y[0] + 12, HOVER);
+		ctx.drawText(textRenderer, textRenderer.trimToWidth(label, right - left - 26), left, y[0] + 2, over ? WHITE : TEXT, false);
+		int sx = right - 18;
+		Glass.panel(ctx, sx, y[0], sx + 18, y[0] + 10, on ? BLURPLE : 0xFF4E5058);
+		ctx.fill(on ? sx + 10 : sx + 2, y[0] + 2, on ? sx + 16 : sx + 8, y[0] + 8, WHITE);
+		if (over)
+			buttons.add(new Btn(left - 4, y[0] - 2, right + 2, y[0] + 12, () -> {
+				flip.run();
+				Config.get().save();
+			}));
+		y[0] += 15;
 	}
 
 	// ---------------------------------------------------------------- server column (far left)
 
+	/** One entry of the server column: a server, or a Discord folder of servers. */
+	private record RailEntry(DGuild guild, Store.Folder folder, List<DGuild> inFolder) {
+	}
+
+	/** Open server folders (kept while the game runs). */
+	private static final Set<String> OPEN_FOLDERS = new HashSet<>();
+
+	/** Your servers in Discord's own order and folders; pinned ones first. New servers not in your settings go on top. */
+	private List<RailEntry> railEntries() {
+		List<String> pins = Config.get().pinnedGuilds;
+		List<RailEntry> out = new ArrayList<>();
+		for (String id : pins) {
+			DGuild g = store.guilds.get(id);
+			if (g != null)
+				out.add(new RailEntry(g, null, null));
+		}
+		Set<String> placed = new HashSet<>(pins);
+		List<RailEntry> ordered = new ArrayList<>();
+		for (Store.Folder f : store.folders) {
+			List<DGuild> gs = new ArrayList<>();
+			for (String id : f.guildIds()) {
+				DGuild g = store.guilds.get(id);
+				if (g != null && placed.add(id))
+					gs.add(g);
+			}
+			if (gs.isEmpty())
+				continue;
+			if (f.id() == null)
+				for (DGuild g : gs)
+					ordered.add(new RailEntry(g, null, null));
+			else
+				ordered.add(new RailEntry(null, f, gs));
+		}
+		for (DGuild g : store.guilds.values())
+			if (placed.add(g.id))
+				out.add(new RailEntry(g, null, null));
+		out.addAll(ordered);
+		return out;
+	}
+
+	private void togglePin(DGuild g) {
+		Config cfg = Config.get();
+		if (!cfg.pinnedGuilds.remove(g.id))
+			cfg.pinnedGuilds.add(g.id);
+		cfg.save();
+	}
+
+	private final ScrollRef railRef = new ScrollRef() {
+		public double get() {
+			return railScroll;
+		}
+
+		public void set(double v) {
+			railScroll = v;
+		}
+	};
+
 	private void renderRail(DrawContext ctx, int mouseX, int mouseY, int x0, int y0, int y1) {
 		int y = y0 + 4;
-		int dmCount = 0;
-		boolean dmUnread = false;
+		int dmCount = store.incomingRequests();
+		boolean dmUnread = dmCount > 0;
 		for (DChannel c : store.channels.values())
 			if (c.hasUnread() && !isViewing(c)) {
 				dmUnread = true;
 				dmCount += Math.max(1, c.unread);
 			}
-		railItem(ctx, mouseX, mouseY, x0, y, y0, y1, guild == null && !mentionsOpen, dmUnread, null, "DM", BLURPLE, "Direct messages", dmCount, this::selectHome);
+		railItem(ctx, mouseX, mouseY, x0, y, y0, y1, guild == null && (chatShown() || pane == Pane.FRIENDS), dmUnread, null, "DM", BLURPLE,
+				"Direct messages & friends", dmCount, this::selectHome, null);
 		y += 24;
 		int mentionTotal = 0;
 		for (DGuild g : store.guilds.values())
 			if (!g.muted)
 				mentionTotal += g.mentionCount();
-		railItem(ctx, mouseX, mouseY, x0, y, y0, y1, mentionsOpen, false, null, "@", 0xFF313338, "Mentions", mentionTotal, this::toggleMentions);
+		railItem(ctx, mouseX, mouseY, x0, y, y0, y1, pane == Pane.MENTIONS, false, null, "@", 0xFF313338, "Mentions", mentionTotal, this::toggleMentions, null);
+		y += 24;
+		railItem(ctx, mouseX, mouseY, x0, y, y0, y1, searchOpen, false, null, "⌕", 0xFF313338, "Find a server", 0, this::openSearch, null);
 		y += 24;
 		ctx.fill(x0 + 8, y, x0 + RAIL - 8, y + 1, 0xFF3F4147);
 		int top = y + 3;
-		List<DGuild> list = new ArrayList<>(store.guilds.values());
-		int total = list.size() * 24 + 4;
+		List<RailEntry> entries = railEntries();
+		int pinned = 0;
+		for (RailEntry e : entries)
+			if (e.guild() != null && Config.get().pinnedGuilds.contains(e.guild().id))
+				pinned++;
+		// Heights: 24 per row (an open folder adds one row per server).
+		int total = 4 + (pinned > 0 ? 6 : 0);
+		for (RailEntry e : entries)
+			total += e.folder() != null && OPEN_FOLDERS.contains(e.folder().id()) ? 24 * (1 + e.inFolder().size()) : 24;
 		railScroll = Math.max(0, Math.min(railScroll, Math.max(0, total - (y1 - top))));
 		ctx.enableScissor(x0, top, x0 + RAIL, y1);
-		for (int i = 0; i < list.size(); i++) {
-			DGuild g = list.get(i);
-			int gy = top + 2 + i * 24 - (int) railScroll;
-			if (gy + 24 < top || gy > y1)
+		int gy = top + 2 - (int) railScroll, i = 0;
+		for (RailEntry e : entries) {
+			if (i++ == pinned && pinned > 0) { // line under the pinned servers
+				ctx.fill(x0 + 8, gy + 1, x0 + RAIL - 8, gy + 2, 0xFF3F4147);
+				gy += 6;
+			}
+			if (e.guild() != null) {
+				gy = railGuild(ctx, mouseX, mouseY, x0, gy, top, y1, e.guild());
 				continue;
-			int mentions = g.muted ? 0 : g.mentionCount();
-			railItem(ctx, mouseX, mouseY, x0, gy, top, y1, guild == g && !mentionsOpen, g.hasUnread(), g.iconUrl(), g.initials(),
-					0xFF313338, g.name, mentions, () -> selectGuild(g));
+			}
+			Store.Folder f = e.folder();
+			boolean openF = OPEN_FOLDERS.contains(f.id());
+			int color = f.color() != 0 ? 0xFF000000 | f.color() : BLURPLE;
+			int mentions = 0;
+			boolean unread = false;
+			StringBuilder names = new StringBuilder();
+			for (DGuild g : e.inFolder()) {
+				mentions += g.muted ? 0 : g.mentionCount();
+				unread |= g.hasUnread();
+				if (names.length() < 60)
+					names.append(names.length() == 0 ? "" : ", ").append(g.name);
+			}
+			String tip = f.name() != null && !f.name().isBlank() ? f.name() : names.toString();
+			if (openF) {
+				int h = 24 * (1 + e.inFolder().size());
+				Glass.panel(ctx, x0 + 2, gy - 2, x0 + RAIL - 2, gy + h - 2, (color & 0xFFFFFF) | 0x30000000);
+			}
+			int fy = gy;
+			if (gy + 24 >= top && gy <= y1) {
+				if (openF) {
+					ctx.fill(x0 + 4, fy, x0 + 24, fy + 20, (color & 0xFFFFFF) | 0x60000000);
+					center(ctx, "▾", x0 + 14, fy + 6, WHITE);
+				} else {
+					ctx.fill(x0 + 4, fy, x0 + 24, fy + 20, (color & 0xFFFFFF) | 0x50000000);
+					int k = 0;
+					for (DGuild g : e.inFolder()) { // 2x2 little icons
+						if (k == 4)
+							break;
+						int mx0 = x0 + 5 + (k % 2) * 9, my0 = fy + 1 + (k / 2) * 9;
+						RemoteImages.Loaded tex = g.iconUrl() == null ? null : RemoteImages.get(g.iconUrl(), 8 * RemoteImages.guiScale(), 8 * RemoteImages.guiScale());
+						if (tex != null)
+							ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), mx0, my0, 0f, 0f, 8, 8, tex.width(), tex.height(), tex.width(), tex.height());
+						else
+							ctx.fill(mx0, my0, mx0 + 8, my0 + 8, 0xFF4E5058);
+						k++;
+					}
+					if (unread)
+						ctx.fill(x0, fy + 7, x0 + 2, fy + 13, WHITE);
+					if (mentions > 0)
+						badge(ctx, x0 + 25, fy + 21, mentions);
+				}
+				boolean over = mouseX >= x0 && mouseX < x0 + RAIL && mouseY >= fy && mouseY < fy + 22 && mouseY >= top && mouseY < y1;
+				if (over) {
+					railTip = tip;
+					railTipY = fy + 6;
+					String fid = f.id();
+					buttons.add(new Btn(x0, Math.max(fy, top), x0 + RAIL, Math.min(fy + 22, y1), () -> {
+						if (!OPEN_FOLDERS.remove(fid))
+							OPEN_FOLDERS.add(fid);
+					}));
+				}
+			}
+			gy += 24;
+			if (openF)
+				for (DGuild g : e.inFolder())
+					gy = railGuild(ctx, mouseX, mouseY, x0, gy, top, y1, g);
 		}
 		ctx.disableScissor();
+		scrollbar(ctx, mouseX, mouseY, x0 + RAIL, top, y1, total, railRef, false);
+	}
+
+	/** One server button in the column; returns the next row's y. Right click pins / unpins it. */
+	private int railGuild(DrawContext ctx, int mouseX, int mouseY, int x0, int gy, int top, int y1, DGuild g) {
+		if (gy + 24 >= top && gy <= y1) {
+			int mentions = g.muted ? 0 : g.mentionCount();
+			boolean pin = Config.get().pinnedGuilds.contains(g.id);
+			railItem(ctx, mouseX, mouseY, x0, gy, top, y1, guild == g && chatShown(), g.hasUnread(), g.iconUrl(), g.initials(),
+					0xFF313338, g.name + (pin ? "  (pinned - right click to unpin)" : "  (right click to pin)"), mentions, () -> selectGuild(g), () -> togglePin(g));
+		}
+		return gy + 24;
 	}
 
 	/** One round-ish button in the server column, with Discord's white pill (selected / unread) and red count. */
 	private void railItem(DrawContext ctx, int mx, int my, int x0, int y, int clipTop, int clipBottom, boolean selected,
-						  boolean unread, String iconUrl, String label, int bg, String tip, int badge, Runnable action) {
+						  boolean unread, String iconUrl, String label, int bg, String tip, int badge, Runnable action, Runnable right) {
 		int ix = x0 + 4, size = 20;
 		if (selected)
 			ctx.fill(x0, y + 2, x0 + 2, y + 18, WHITE);
@@ -517,7 +974,7 @@ public final class DiscordScreen extends Screen {
 		if (over) {
 			railTip = tip;
 			railTipY = y + 6;
-			buttons.add(new Btn(x0, Math.max(y, clipTop), x0 + RAIL, Math.min(y + 22, clipBottom), action));
+			buttons.add(new Btn(x0, Math.max(y, clipTop), x0 + RAIL, Math.min(y + 22, clipBottom), action, right));
 		}
 	}
 
@@ -530,7 +987,7 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private void renderRailTip(DrawContext ctx) {
-		if (railTip == null || railTip.isEmpty())
+		if (railTip == null || railTip.isEmpty() || railTipY < 0)
 			return;
 		int x = railX1() + 4, w = textRenderer.getWidth(railTip) + 8;
 		Glass.panel(ctx, x, railTipY - 3, x + w, railTipY + 10, POPUP);
@@ -538,26 +995,131 @@ public final class DiscordScreen extends Screen {
 		ctx.drawText(textRenderer, railTip, x + 4, railTipY, WHITE, false);
 	}
 
+	// ---------------------------------------------------------------- server search
+
+	private void openSearch() {
+		searchOpen = !searchOpen;
+		searchField.setText("");
+		profileUser = null;
+		messageMenu = null;
+		updateFocus();
+	}
+
+	private List<DGuild> searchResults() {
+		String q = searchField.getText().trim().toLowerCase(Locale.ROOT);
+		List<DGuild> starts = new ArrayList<>(), contains = new ArrayList<>();
+		for (RailEntry e : railEntries()) {
+			List<DGuild> gs = e.guild() != null ? List.of(e.guild()) : e.inFolder();
+			for (DGuild g : gs) {
+				String n = g.name.toLowerCase(Locale.ROOT);
+				if (q.isEmpty() || n.startsWith(q))
+					starts.add(g);
+				else if (n.contains(q))
+					contains.add(g);
+			}
+		}
+		starts.addAll(contains);
+		return starts;
+	}
+
+	/** Search box next to the server column: type a name, click (or Enter) to go there, ★ to pin. */
+	private void renderSearch(DrawContext ctx, int mx, int my) {
+		int x = railX1() + 4, y = wy0 + 24, w = Math.min(220, wx1 - x - 8);
+		List<DGuild> results = searchResults();
+		int rows = Math.min(results.size(), Math.max(1, (wy1 - y - 40) / 18));
+		int h = 26 + Math.max(1, rows) * 18 + 4;
+		buttons.add(new Btn(0, 0, width, height, () -> {
+			searchOpen = false;
+			updateFocus();
+		}));
+		buttons.add(new Btn(x, y, x + w, y + h, () -> {
+		}));
+		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
+		Glass.panel(ctx, x + 6, y + 6, x + w - 6, y + 20, INPUT_BG);
+		Glass.edge(ctx, x + 6, y + 6, x + w - 6, y + 20, 0x605865F2);
+		searchField.setX(x + 10);
+		searchField.setY(y + 9);
+		searchField.setWidth(w - 20);
+		if (results.isEmpty())
+			ctx.drawText(textRenderer, "No server with that name", x + 8, y + 30, MUTED, false);
+		int scale = RemoteImages.guiScale();
+		for (int i = 0; i < rows; i++) {
+			DGuild g = results.get(i);
+			int ry = y + 26 + i * 18;
+			boolean over = mx >= x && mx < x + w && my >= ry && my < ry + 18;
+			if (over || i == 0 && !searchField.getText().isEmpty())
+				ctx.fill(x + 3, ry, x + w - 3, ry + 18, over ? HOVER : SELECTED);
+			RemoteImages.Loaded tex = g.iconUrl() == null ? null : RemoteImages.get(g.iconUrl(), 14 * scale, 14 * scale);
+			if (tex != null)
+				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), x + 8, ry + 2, 0f, 0f, 14, 14, tex.width(), tex.height(), tex.width(), tex.height());
+			else
+				ctx.fill(x + 8, ry + 2, x + 22, ry + 16, 0xFF4E5058);
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(g.name, w - 46), x + 27, ry + 5, WHITE, false);
+			boolean pin = Config.get().pinnedGuilds.contains(g.id);
+			int sx = x + w - 16;
+			boolean starOver = mx >= sx - 2 && mx < sx + 10 && my >= ry && my < ry + 18;
+			ctx.drawText(textRenderer, pin ? "★" : "☆", sx, ry + 5, pin ? YELLOW : starOver ? WHITE : MUTED, false);
+			if (over)
+				buttons.add(new Btn(x, ry, x + w, ry + 18, () -> {
+					searchOpen = false;
+					selectGuild(g);
+				}));
+			if (starOver)
+				buttons.add(new Btn(sx - 2, ry, sx + 10, ry + 18, () -> togglePin(g)));
+		}
+	}
+
 	// ---------------------------------------------------------------- sidebar lists
+
+	private final ScrollRef listRef = new ScrollRef() {
+		public double get() {
+			return listScroll;
+		}
+
+		public void set(double v) {
+			listScroll = v;
+		}
+	};
 
 	private void renderList(DrawContext ctx, int mouseX, int mouseY, int x0, int top, int x1, int bottom) {
 		List<DChannel> list = store.sortedChannels();
-		int total = list.size() * ROW;
+		int total = (list.size() + 1) * ROW;
 		listScroll = Math.max(0, Math.min(listScroll, Math.max(0, total - (bottom - top))));
 		ctx.enableScissor(x0, top, x1, bottom);
 		int scale = RemoteImages.guiScale();
+		// "Friends" row first.
+		{
+			int y = top - (int) listScroll;
+			boolean hover = mouseX >= x0 && mouseX < x1 && mouseY >= y && mouseY < y + ROW && mouseY >= top && mouseY < bottom;
+			if (pane == Pane.FRIENDS) {
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, SELECTED);
+				ctx.fill(x0 + 1, y + 6, x0 + 2, y + ROW - 6, WHITE);
+			} else if (hover)
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, HOVER);
+			ctx.fill(x0 + 7, y + 4, x0 + 23, y + 20, 0xFF4E5058);
+			center(ctx, "☺", x0 + 15, y + 8, WHITE);
+			ctx.drawText(textRenderer, "Friends", x0 + 28, y + 8, pane == Pane.FRIENDS ? WHITE : TEXT, false);
+			int req = store.incomingRequests();
+			if (req > 0)
+				badge(ctx, x1 - 6, y + 16, req);
+			if (hover)
+				buttons.add(new Btn(x0, Math.max(y, top), x1, Math.min(y + ROW, bottom), () -> setPane(Pane.FRIENDS)));
+		}
 		for (int i = 0; i < list.size(); i++) {
-			int y = top + i * ROW - (int) listScroll;
+			int y = top + (i + 1) * ROW - (int) listScroll;
 			if (y + ROW < top || y > bottom)
 				continue;
 			DChannel c = list.get(i);
 			boolean hover = mouseX >= x0 && mouseX < x1 && mouseY >= y && mouseY < y + ROW && mouseY >= top && mouseY < bottom;
-			if (isViewing(c)) {
+			if (isViewing(c) && chatShown()) {
 				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, SELECTED);
 				ctx.fill(x0 + 1, y + 6, x0 + 2, y + ROW - 6, WHITE);
 			} else if (hover)
 				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, HOVER);
 			drawAvatar(ctx, c.iconUrl(), x0 + 7, y + 4, 16, scale, c.isGroup() ? BLURPLE : 0xFF4E5058);
+			if (!c.isGroup() && !c.recipients.isEmpty())
+				statusDot(ctx, x0 + 18, y + 15, c.recipients.get(0).status);
 			boolean unread = c.hasUnread() && !isViewing(c);
 			String count = unread && c.unread > 0 ? (c.unread > 99 ? "99+" : String.valueOf(c.unread)) : null;
 			int nameMax = x1 - x0 - 32 - (unread ? (count != null ? textRenderer.getWidth(count) + 10 : 10) : 0);
@@ -571,7 +1133,22 @@ public final class DiscordScreen extends Screen {
 		}
 		ctx.disableScissor();
 		if (list.isEmpty() && store.me != null)
-			ctx.drawText(textRenderer, "No DMs yet", x0 + 8, top + 8, MUTED, false);
+			ctx.drawText(textRenderer, "No DMs yet", x0 + 8, top + ROW + 8, MUTED, false);
+		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, listRef, false);
+	}
+
+	/** Small online / idle / dnd dot (nothing if unknown or offline). */
+	private void statusDot(DrawContext ctx, int x, int y, String status) {
+		if (status == null || "offline".equals(status) || "invisible".equals(status))
+			return;
+		int c = switch (status) {
+			case "online" -> GREEN;
+			case "idle" -> YELLOW;
+			case "dnd" -> RED;
+			default -> 0xFF80848E;
+		};
+		ctx.fill(x - 1, y - 1, x + 6, y + 6, 0xFF1A1B1F);
+		ctx.fill(x, y, x + 5, y + 5, c);
 	}
 
 	/** The rows of the server sidebar (collapsed categories hide their channels). */
@@ -592,14 +1169,19 @@ public final class DiscordScreen extends Screen {
 	private void renderGuildList(DrawContext ctx, int mouseX, int mouseY, int x0, int top, int x1, int bottom) {
 		DGuild g = guild;
 		List<DChannel> rows = guildRows(g);
-		int total = rows.size() * CH_ROW + 6;
+		int total = 6;
+		for (DChannel c : rows)
+			total += CH_ROW + (c.isVoice() ? g.inVoice(c, store.users).size() * 12 : 0);
 		listScroll = Math.max(0, Math.min(listScroll, Math.max(0, total - (bottom - top))));
 		ctx.enableScissor(x0, top, x1, bottom);
-		for (int i = 0; i < rows.size(); i++) {
-			int y = top + 3 + i * CH_ROW - (int) listScroll;
-			if (y + CH_ROW < top || y > bottom)
+		int y = top + 3 - (int) listScroll, scale = RemoteImages.guiScale();
+		for (DChannel c : rows) {
+			List<DUser> voice = c.isVoice() ? g.inVoice(c, store.users) : List.of();
+			int rowH = CH_ROW + voice.size() * 12;
+			if (y + rowH < top || y > bottom) {
+				y += rowH;
 				continue;
-			DChannel c = rows.get(i);
+			}
 			boolean hover = mouseX >= x0 && mouseX < x1 && mouseY >= y && mouseY < y + CH_ROW && mouseY >= top && mouseY < bottom;
 			if (c.isCategory()) {
 				String arrow = COLLAPSED.contains(c.id) ? "▸ " : "▾ ";
@@ -610,10 +1192,11 @@ public final class DiscordScreen extends Screen {
 						if (!COLLAPSED.remove(c.id))
 							COLLAPSED.add(c.id);
 					}));
+				y += rowH;
 				continue;
 			}
-			boolean viewing = isViewing(c);
-			boolean unread = !viewing && !c.muted && c.hasUnread();
+			boolean viewing = isViewing(c) && chatShown();
+			boolean unread = !viewing && !c.muted && !c.isVoice() && c.hasUnread();
 			if (viewing)
 				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + CH_ROW - 1, SELECTED);
 			else if (hover)
@@ -622,23 +1205,43 @@ public final class DiscordScreen extends Screen {
 				ctx.fill(x0, y + 5, x0 + 2, y + 11, WHITE);
 			int nameMax = x1 - x0 - 14 - (c.mentions > 0 ? 16 : 0);
 			int color = viewing || unread ? WHITE : c.muted ? 0xFF5C5E66 : MUTED;
-			ctx.drawText(textRenderer, textRenderer.trimToWidth((c.type == 5 ? "» " : "# ") + c.title(), nameMax), x0 + 8, y + 4, color, false);
+			String prefix = c.isVoice() ? "♪ " : c.type == 5 ? "» " : "# ";
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(prefix + c.title(), nameMax), x0 + 8, y + 4, color, false);
 			if (c.mentions > 0 && !viewing)
 				badge(ctx, x1 - 5, y + 13, c.mentions);
 			if (hover)
 				buttons.add(new Btn(x0, Math.max(y, top), x1, Math.min(y + CH_ROW, bottom), () -> openChat(c)));
+			// People in this voice channel.
+			int vy = y + CH_ROW;
+			for (DUser u : voice) {
+				drawAvatar(ctx, u.avatarUrl(), x0 + 16, vy + 1, 10, scale, 0xFF4E5058);
+				ctx.drawText(textRenderer, textRenderer.trimToWidth(g.nameOf(u), x1 - x0 - 34), x0 + 30, vy + 2, MUTED, false);
+				boolean over = mouseX >= x0 && mouseX < x1 && mouseY >= vy && mouseY < vy + 12 && mouseY >= top && mouseY < bottom;
+				if (over) {
+					int px = mouseX, py = mouseY;
+					buttons.add(new Btn(x0, vy, x1, vy + 12, () -> showProfile(u, g, px, py)));
+				}
+				vy += 12;
+			}
+			y += rowH;
 		}
 		ctx.disableScissor();
 		if (rows.isEmpty())
-			ctx.drawText(textRenderer, "No text channels you can see", x0 + 6, top + 8, MUTED, false);
+			ctx.drawText(textRenderer, "No channels you can see", x0 + 6, top + 8, MUTED, false);
+		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, listRef, false);
 	}
 
 	// ---------------------------------------------------------------- navigation
 
 	private void openChat(DChannel c) {
+		if (c != open)
+			cancelEditReply();
 		open = c;
-		mentionsOpen = false;
+		pane = Pane.CHAT;
 		profileUser = null;
+		messageMenu = null;
+		actionError = null;
+		searchOpen = false;
 		store.viewing = c.id;
 		chatScroll = 0;
 		emojiPicker = shotPicker = false;
@@ -669,7 +1272,7 @@ public final class DiscordScreen extends Screen {
 	/** Home button: back to your DMs, on the chat you had open there. */
 	private void selectHome() {
 		guild = null;
-		mentionsOpen = false;
+		pane = Pane.CHAT;
 		listScroll = 0;
 		DChannel last = store.channels.get(navLastDmId);
 		if (last != null) {
@@ -689,7 +1292,7 @@ public final class DiscordScreen extends Screen {
 		if (c == null || !g.canView(c)) {
 			c = null;
 			for (DChannel ch : g.orderedChannels())
-				if (!ch.isCategory()) {
+				if (!ch.isCategory() && !ch.isVoice()) {
 					c = ch;
 					break;
 				}
@@ -699,7 +1302,8 @@ public final class DiscordScreen extends Screen {
 			return;
 		}
 		guild = g;
-		mentionsOpen = false;
+		pane = Pane.CHAT;
+		searchOpen = false;
 		open = null;
 		store.viewing = null;
 		navGuildId = g.id;
@@ -708,13 +1312,20 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private void toggleMentions() {
-		mentionsOpen = !mentionsOpen;
+		setPane(pane == Pane.MENTIONS ? Pane.CHAT : Pane.MENTIONS);
+	}
+
+	/** Switches the right part between the chat, mentions, settings and friends. */
+	private void setPane(Pane p) {
+		pane = p;
 		profileUser = null;
-		mentionsScroll = 0;
-		store.viewing = mentionsOpen || open == null ? null : open.id;
-		if (mentionsOpen)
+		messageMenu = null;
+		mentionsScroll = paneScroll = 0;
+		emojiPicker = shotPicker = false;
+		store.viewing = p == Pane.CHAT && open != null ? open.id : null;
+		if (p == Pane.MENTIONS)
 			discord.loadMentions(); // fresh list each time
-		else if (open != null)
+		else if (p == Pane.CHAT && open != null)
 			discord.markRead(open);
 		updateFocus();
 	}
@@ -779,7 +1390,7 @@ public final class DiscordScreen extends Screen {
 		for (int i = 0; i < msgs.size(); i++) {
 			DMessage m = msgs.get(i);
 			header[i] = i == 0 || startsGroup(msgs.get(i - 1), m);
-			heights[i] = layout(m, textW).height() + (header[i] ? LINE + 6 : 1);
+			heights[i] = layout(m, textW).height() + (header[i] ? LINE + 6 + (m.replyText != null ? LINE : 0) : 1);
 			total += heights[i];
 		}
 		chatContentHeight = total;
@@ -798,6 +1409,31 @@ public final class DiscordScreen extends Screen {
 				continue;
 			DMessage m = msgs.get(i);
 			int ty = y;
+			// Hover: highlight + "..." button; right click anywhere on it opens the same menu.
+			boolean rowOver = mouseX >= x0 && mouseX < x1 - 8 && mouseY >= y && mouseY < y + heights[i] && mouseY >= top && mouseY < bottom;
+			boolean menuHere = messageMenu != null && messageMenu.m() == m;
+			if ((rowOver || menuHere || m == editing || m == replyingTo) && !m.pending) {
+				ctx.fill(x0 + 2, y, x1 - 8, y + heights[i], m == editing || m == replyingTo ? 0x28000000 | (BLURPLE & 0xFFFFFF) : 0x10FFFFFF);
+				int fy = y, fh = heights[i], mx1 = mouseX, my1 = mouseY;
+				buttons.add(new Btn(x0 + 2, Math.max(fy, top), x1 - 8, Math.min(fy + fh, bottom), null, () -> openMenu(m, c, mx1, my1)));
+				if (rowOver) {
+					int bx = x1 - 24, by = Math.max(top + 1, y + 1);
+					boolean bo = mouseX >= bx && mouseX < bx + 14 && mouseY >= by && mouseY < by + 10;
+					Glass.panel(ctx, bx, by, bx + 14, by + 10, bo ? 0x60FFFFFF : 0x30FFFFFF);
+					center(ctx, "...", bx + 7, by + 1, WHITE);
+					buttons.add(new Btn(bx, by, bx + 14, by + 10, () -> openMenu(m, c, bx, by + 10)));
+				}
+			}
+			if (header[i] && m.replyText != null) { // "| @name: their message"
+				ty += 4;
+				ctx.fill(x0 + 15, ty + 4, x0 + 16, ty + 10, 0xFF4E5058);
+				ctx.fill(x0 + 15, ty + 4, textX - 4, ty + 5, 0xFF4E5058);
+				String who = m.replyAuthor == null ? "" : "@" + (g != null ? g.nameOf(m.replyAuthor) : m.replyAuthor.name()) + " ";
+				ctx.drawText(textRenderer, who, textX, ty, 0xFFB5BAC1, false);
+				int rx = textX + textRenderer.getWidth(who);
+				ctx.drawText(textRenderer, textRenderer.trimToWidth(m.replyText, Math.max(10, x1 - 30 - rx)), rx, ty, 0xFF80848E, false);
+				ty += LINE - 4;
+			}
 			if (header[i]) {
 				ty += 5;
 				drawAvatar(ctx, m.author == null ? null : m.author.avatarUrl(), x0 + 8, ty, 16, scale, 0xFF4E5058);
@@ -823,7 +1459,18 @@ public final class DiscordScreen extends Screen {
 		ctx.disableScissor();
 		if (c.messages.isEmpty())
 			center(ctx, "No messages yet - say hi!", (x0 + x1) / 2, (top + bottom) / 2, MUTED);
+		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, chatRef, true);
 	}
+
+	private final ScrollRef chatRef = new ScrollRef() {
+		public double get() {
+			return chatScroll;
+		}
+
+		public void set(double v) {
+			chatScroll = v;
+		}
+	};
 
 	/** Text (with emojis), pictures and files of a message, starting at (textX, ty). */
 	private void drawBody(DrawContext ctx, DMessage m, Layout l, int textX, int ty, int textW, int color, int mouseX, int mouseY, int top, int bottom) {
@@ -868,6 +1515,8 @@ public final class DiscordScreen extends Screen {
 	}
 
 	private static boolean startsGroup(DMessage prev, DMessage m) {
+		if (m.replyText != null)
+			return true;
 		if (prev.author == null || m.author == null || !prev.author.id.equals(m.author.id))
 			return true;
 		if (prev.time == null || m.time == null)
@@ -1017,6 +1666,290 @@ public final class DiscordScreen extends Screen {
 		}
 	}
 
+	// ---------------------------------------------------------------- message menu: edit, delete, reply, copy ...
+
+	private void openMenu(DMessage m, DChannel c, int x, int y) {
+		if (m.pending || m.id == null)
+			return;
+		messageMenu = new MsgMenu(m, c, x, y);
+		deleteArmed = false;
+		profileUser = null;
+		emojiPicker = shotPicker = false;
+	}
+
+	private boolean mine(DMessage m) {
+		return m.author != null && store.me != null && m.author.id.equals(store.me.id);
+	}
+
+	private void renderMessageMenu(DrawContext ctx, int mx, int my) {
+		MsgMenu mm = messageMenu;
+		DMessage m = mm.m();
+		DChannel c = mm.c();
+		DGuild g = guildOf(c);
+		boolean canSend = g == null || g.canSend(c);
+		boolean canManage = g != null && (g.permissions(c) & (1L << 13)) != 0; // Manage Messages
+		boolean normal = m.type == 0 || m.type == 19;
+		List<String> labels = new ArrayList<>();
+		List<Runnable> actions = new ArrayList<>();
+		List<Integer> colors = new ArrayList<>();
+		if (mine(m) && normal) {
+			labels.add("Edit Message");
+			colors.add(TEXT);
+			actions.add(() -> startEdit(m, c));
+		}
+		if (canSend && normal) {
+			labels.add("Reply");
+			colors.add(TEXT);
+			actions.add(() -> startReply(m, c));
+		}
+		labels.add("Copy Text");
+		colors.add(TEXT);
+		actions.add(() -> client.keyboard.setClipboard(m.content));
+		labels.add("Mark Unread");
+		colors.add(TEXT);
+		actions.add(() -> {
+			discord.markUnread(c, m);
+			store.viewing = null; // stays unread until you open the chat again
+		});
+		if (canSend && m.author != null && m.author.username != null && c == open && chatShown()) {
+			labels.add("Mention");
+			colors.add(TEXT);
+			actions.add(() -> {
+				chosenMentions.put(m.author.username, m.author.id);
+				input.write("@" + m.author.username + " ");
+				setFocused(input);
+			});
+		}
+		if (mine(m) || canManage) {
+			labels.add(deleteArmed ? "Click again to delete" : "Delete Message");
+			colors.add(RED);
+			actions.add(() -> {
+				if (!deleteArmed) {
+					deleteArmed = true;
+					return;
+				}
+				deleteArmed = false;
+				discord.delete(c, m, err -> actionError = err == null ? null : "Couldn't delete: " + err);
+				if (m == editing || m == replyingTo)
+					cancelEditReply();
+			});
+		}
+		int w = 0;
+		for (String l : labels)
+			w = Math.max(w, textRenderer.getWidth(l));
+		w += 20;
+		int rowH = 14, h = labels.size() * rowH + 6;
+		int x = Math.max(4, Math.min(mm.x() - w, width - w - 4)), y = Math.max(4, Math.min(mm.y(), height - h - 4));
+		buttons.add(new Btn(0, 0, width, height, () -> messageMenu = null));
+		buttons.add(new Btn(x, y, x + w, y + h, () -> {
+		}));
+		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
+		for (int i = 0; i < labels.size(); i++) {
+			int ry = y + 3 + i * rowH;
+			boolean over = mx >= x && mx < x + w && my >= ry && my < ry + rowH;
+			int col = colors.get(i);
+			if (over)
+				Glass.panel(ctx, x + 3, ry, x + w - 3, ry + rowH, col == RED ? 0xFFDA373C : BLURPLE);
+			ctx.drawText(textRenderer, labels.get(i), x + 10, ry + 3, over ? WHITE : col, false);
+			Runnable a = actions.get(i);
+			boolean isDelete = col == RED;
+			buttons.add(new Btn(x, ry, x + w, ry + rowH, () -> {
+				a.run();
+				if (!(isDelete && deleteArmed)) // first click on Delete only asks to confirm
+					messageMenu = null;
+			}));
+		}
+	}
+
+	private void startEdit(DMessage m, DChannel c) {
+		if (c != open)
+			return;
+		if (editing == null)
+			savedDraft = input.getText();
+		replyingTo = null;
+		editing = m;
+		input.setText(m.content);
+		input.setCursorToEnd(false);
+		setFocused(input);
+	}
+
+	private void startReply(DMessage m, DChannel c) {
+		if (c != open)
+			return;
+		if (editing != null)
+			cancelEditReply();
+		replyingTo = m;
+		setFocused(input);
+	}
+
+	private void cancelEditReply() {
+		if (editing != null) {
+			input.setText(savedDraft == null ? "" : savedDraft);
+			savedDraft = null;
+		}
+		editing = null;
+		replyingTo = null;
+	}
+
+	/** Up arrow in an empty box: edit your last message (like Discord). */
+	private boolean editLast() {
+		if (open == null || !input.getText().isEmpty() || editing != null)
+			return false;
+		for (int i = open.messages.size() - 1; i >= 0; i--) {
+			DMessage m = open.messages.get(i);
+			if (mine(m) && !m.pending && m.id != null && (m.type == 0 || m.type == 19)) {
+				startEdit(m, open);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// ---------------------------------------------------------------- friends
+
+	private static final String[] FRIEND_TABS = {"Online", "All", "Pending", "Add Friend"};
+
+	private void sendFriendRequest() {
+		String name = friendField.getText().trim();
+		if (name.isEmpty())
+			return;
+		friendMsg = "Sending...";
+		friendMsgOk = true;
+		discord.addFriend(name, err -> {
+			friendMsgOk = err == null;
+			friendMsg = err == null ? "Friend request sent to " + name : err;
+			if (err == null)
+				friendField.setText("");
+		});
+	}
+
+	/** Friends page: tabs for online / all / pending, and adding someone by username. */
+	private void renderFriends(DrawContext ctx, int mx, int my, int x0, int y0, int x1, int y1) {
+		// Header: title + tabs
+		ctx.drawText(textRenderer, "Friends", x0 + 8, y0 + 6, WHITE, false);
+		int tx = x0 + 14 + textRenderer.getWidth("Friends");
+		for (int i = 0; i < FRIEND_TABS.length; i++) {
+			int pending = store.incomingRequests();
+			String label = FRIEND_TABS[i] + (i == 2 && pending > 0 ? " (" + pending + ")" : "");
+			int idx = i, w = textRenderer.getWidth(label) + 6;
+			if (tx + w > x1 - 4)
+				break;
+			smallButton(ctx, tx, y0 + 4, label, mx, my, () -> {
+				friendTab = idx;
+				friendMsg = null;
+				paneScroll = 0;
+				updateFocus();
+			});
+			if (friendTab == i)
+				Glass.edge(ctx, tx, y0 + 4, tx + w, y0 + 15, idx == 3 ? GREEN : BLURPLE);
+			tx += w + 4;
+		}
+		int top = y0 + HEAD, bottom = y1;
+		if (friendTab == 3) {
+			int left = x0 + 12, right = x1 - 12;
+			ctx.drawText(textRenderer, "ADD FRIEND", left, top + 10, WHITE, false);
+			ctx.drawText(textRenderer, textRenderer.trimToWidth("You can add friends with their Discord username.", right - left), left, top + 24, MUTED, false);
+			int fy = top + 38, bw = textRenderer.getWidth("Send Request") + 6;
+			Glass.panel(ctx, left, fy, right, fy + 18, INPUT_BG);
+			Glass.edge(ctx, left, fy, right, fy + 18, friendField.isFocused() ? 0x805865F2 : DIVIDER);
+			friendField.setX(left + 5);
+			friendField.setY(fy + 5);
+			friendField.setWidth(Math.max(20, right - left - bw - 16));
+			smallButton(ctx, right - bw - 4, fy + 4, "Send Request", mx, my, this::sendFriendRequest);
+			if (friendMsg != null)
+				for (OrderedText line : textRenderer.wrapLines(Text.literal(friendMsg), right - left)) {
+					fy += LINE;
+					ctx.drawText(textRenderer, line, left, fy + 14, friendMsgOk ? GREEN : RED, false);
+				}
+			return;
+		}
+		// Lists
+		List<DUser> people = new ArrayList<>();
+		List<Integer> types = new ArrayList<>();
+		if (friendTab == 2) {
+			for (DUser u : store.relationshipUsers(3)) {
+				people.add(u);
+				types.add(3);
+			}
+			for (DUser u : store.relationshipUsers(4)) {
+				people.add(u);
+				types.add(4);
+			}
+		} else {
+			for (DUser u : store.relationshipUsers(1))
+				if (friendTab == 1 || (u.status != null && !"offline".equals(u.status) && !"invisible".equals(u.status))) {
+					people.add(u);
+					types.add(1);
+				}
+		}
+		String head = (friendTab == 0 ? "ONLINE" : friendTab == 1 ? "ALL FRIENDS" : "PENDING") + " - " + people.size();
+		int rowH = 26, total = 18 + people.size() * rowH;
+		paneScroll = Math.max(0, Math.min(paneScroll, Math.max(0, total - (bottom - top))));
+		ctx.enableScissor(x0, top, x1, bottom);
+		int y = top + 4 - (int) paneScroll, scale = RemoteImages.guiScale();
+		ctx.drawText(textRenderer, head, x0 + 12, y + 2, 0xFF80848E, false);
+		y += 14;
+		if (people.isEmpty())
+			ctx.drawText(textRenderer, friendTab == 2 ? "No pending requests" : friendTab == 0 ? "No friends online right now" : "No friends yet - add some in Add Friend",
+					x0 + 12, y + 8, MUTED, false);
+		for (int i = 0; i < people.size(); i++, y += rowH) {
+			if (y + rowH < top || y > bottom)
+				continue;
+			DUser u = people.get(i);
+			int type = types.get(i);
+			boolean over = mx >= x0 + 6 && mx < x1 - 8 && my >= y && my < y + rowH && my >= top && my < bottom;
+			ctx.fill(x0 + 10, y, x1 - 12, y + 1, DIVIDER);
+			if (over)
+				Glass.panel(ctx, x0 + 6, y + 1, x1 - 8, y + rowH - 1, HOVER);
+			drawAvatar(ctx, u.avatarUrl(), x0 + 12, y + 4, 18, scale, 0xFF4E5058);
+			statusDot(ctx, x0 + 25, y + 17, u.status);
+			// Buttons on the right
+			List<String> labels = new ArrayList<>();
+			List<Runnable> acts = new ArrayList<>();
+			if (type == 1) {
+				labels.add("Message");
+				acts.add(() -> discord.openDm(u, this::openChat));
+			} else if (type == 3) {
+				labels.add("Accept");
+				acts.add(() -> discord.acceptFriend(u, err -> friendMsg = err));
+				labels.add("Ignore");
+				acts.add(() -> discord.removeRelationship(u, err -> friendMsg = err));
+			} else {
+				labels.add("Cancel");
+				acts.add(() -> discord.removeRelationship(u, err -> friendMsg = err));
+			}
+			int bx = x1 - 14;
+			for (int k = labels.size() - 1; k >= 0; k--) {
+				bx -= textRenderer.getWidth(labels.get(k)) + 6;
+				smallButton(ctx, bx, y + 8, labels.get(k), mx, my, acts.get(k));
+				bx -= 4;
+			}
+			int textMax = bx - (x0 + 36) - 4;
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(u.name(), textMax), x0 + 36, y + 4, WHITE, false);
+			String sub = type == 3 ? "Incoming friend request" : type == 4 ? "Outgoing friend request"
+					: u.customStatus != null ? u.customStatus : u.activity != null ? u.activity : u.status != null ? statusName(u.status) : "@" + u.username;
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(sub, textMax), x0 + 36, y + 15, MUTED, false);
+			if (over) {
+				int px = mx, py = my;
+				buttons.add(new Btn(x0 + 6, y + 1, bx, y + rowH - 1, () -> showProfile(u, null, px, py)));
+			}
+		}
+		ctx.disableScissor();
+		if (friendMsg != null && friendTab != 3)
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(friendMsg, x1 - x0 - 20), x0 + 10, bottom - 12, RED, false);
+		scrollbar(ctx, mx, my, x1, top, bottom, total, paneRef, false);
+	}
+
+	private static String statusName(String status) {
+		return switch (status) {
+			case "online" -> "Online";
+			case "idle" -> "Idle";
+			case "dnd" -> "Do Not Disturb";
+			default -> "Offline";
+		};
+	}
+
 	// ---------------------------------------------------------------- mentions view
 
 	private void renderMentions(DrawContext ctx, int mouseX, int mouseY, int x0, int top, int x1, int bottom) {
@@ -1063,6 +1996,15 @@ public final class DiscordScreen extends Screen {
 			y += h;
 		}
 		ctx.disableScissor();
+		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, new ScrollRef() {
+			public double get() {
+				return mentionsScroll;
+			}
+
+			public void set(double v) {
+				mentionsScroll = v;
+			}
+		}, false);
 	}
 
 	// ---------------------------------------------------------------- member list (right)
@@ -1145,6 +2087,15 @@ public final class DiscordScreen extends Screen {
 			y += 20;
 		}
 		ctx.disableScissor();
+		scrollbar(ctx, mouseX, mouseY, x1, top, bottom, total, new ScrollRef() {
+			public double get() {
+				return memberScroll;
+			}
+
+			public void set(double v) {
+				memberScroll = v;
+			}
+		}, false);
 	}
 
 	// ---------------------------------------------------------------- profile card
@@ -1155,31 +2106,70 @@ public final class DiscordScreen extends Screen {
 		profileX = x;
 		profileY = y;
 		emojiPicker = shotPicker = false;
+		messageMenu = null;
+		discord.loadProfile(u, g == null ? null : g.id); // bio + pronouns, once
 	}
 
 	private void renderProfile(DrawContext ctx, int mouseX, int mouseY) {
 		DUser u = profileUser;
 		DGuild g = profileGuild;
-		int w = 170;
+		int w = 190, tw = w - 16;
 		DGuild.Member mem = g == null ? null : g.members.get(u.id);
-		List<OrderedText> roleLines = new ArrayList<>();
-		if (mem != null) {
-			List<String> roles = g.roleNames(mem);
-			if (!roles.isEmpty())
-				roleLines = textRenderer.wrapLines(Text.literal(String.join(", ", roles)), w - 16);
-			if (roleLines.size() > 3)
-				roleLines = roleLines.subList(0, 3);
-		}
 		String display = g != null ? g.nameOf(u) : u.name();
-		String handle = "@" + (u.username != null ? u.username : u.id);
+		String handle = "@" + (u.username != null ? u.username : u.id) + (u.pronouns != null ? "  -  " + u.pronouns : "");
 		String nickNote = g != null && !display.equals(u.name()) ? "Also known as " + u.name() : null;
 		long created = (Json.snowflake(u.id) >> 22) + 1420070400000L;
 		String since = "On Discord since " + DAY.format(java.time.Instant.ofEpochMilli(created).atZone(ZoneId.systemDefault()));
 		boolean isMe = store.me != null && store.me.id.equals(u.id);
-		DChannel dm = isMe ? null : store.dmWith(u);
-		boolean canMention = open != null && !mentionsOpen && canSendHere() && u.username != null;
+		Integer rel = store.relationships.get(u.id);
+		boolean canMention = open != null && chatShown() && canSendHere() && u.username != null;
 
-		int h = 46 + (nickNote != null ? LINE : 0) + LINE + (roleLines.isEmpty() ? 0 : LINE + roleLines.size() * LINE + 2) + 20;
+		// Everything below the name, as lines: [text, colour]
+		List<OrderedText> lines = new ArrayList<>();
+		List<Integer> colors = new ArrayList<>();
+		java.util.function.BiConsumer<String, Integer> add = (text, color) -> {
+			for (OrderedText l : textRenderer.wrapLines(Text.literal(text), tw)) {
+				lines.add(l);
+				colors.add(color);
+			}
+		};
+		java.util.function.BiConsumer<String, Integer> addCapped = (text, color) -> {
+			List<OrderedText> wrapped = textRenderer.wrapLines(Text.literal(text), tw);
+			for (int i = 0; i < Math.min(4, wrapped.size()); i++) {
+				lines.add(wrapped.get(i));
+				colors.add(color);
+			}
+		};
+		if (u.customStatus != null)
+			add.accept("\"" + u.customStatus + "\"", TEXT);
+		if (u.activity != null)
+			add.accept(u.activity, GREEN);
+		if (u.status != null && u.customStatus == null && u.activity == null)
+			add.accept(statusName(u.status), MUTED);
+		if (nickNote != null)
+			add.accept(nickNote, MUTED);
+		if (u.bio != null) {
+			add.accept("About me", WHITE);
+			addCapped.accept(u.bio.replace('\n', ' '), TEXT);
+		} else if (u.profileLoading) {
+			add.accept("Loading profile...", 0xFF6D6F78);
+		}
+		if (mem != null) {
+			List<String> roles = g.roleNames(mem);
+			if (!roles.isEmpty()) {
+				add.accept("Roles", WHITE);
+				List<OrderedText> wrapped = textRenderer.wrapLines(Text.literal(String.join(", ", roles)), tw);
+				for (int i = 0; i < Math.min(3, wrapped.size()); i++) {
+					lines.add(wrapped.get(i));
+					colors.add(TEXT);
+				}
+			}
+		}
+		add.accept(since, MUTED);
+		if (rel != null && rel == 1)
+			add.accept("Your friend", 0xFF6D6F78);
+
+		int h = 48 + lines.size() * LINE + 22;
 		int x = Math.max(4, Math.min(profileX + 6, width - w - 4)), y = Math.max(4, Math.min(profileY - 10, height - h - 4));
 
 		// Clicking outside closes it; clicks on the card itself don't reach what's under it.
@@ -1188,33 +2178,44 @@ public final class DiscordScreen extends Screen {
 		}));
 
 		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
-		ctx.fillGradient(x + 1, y + 1, x + w - 1, y + 22, 0xA05865F2, 0x405865F2);
+		int banner = 0xA0000000 | (BLURPLE & 0xFFFFFF);
+		ctx.fillGradient(x + 1, y + 1, x + w - 1, y + 22, banner, 0x40000000 | (BLURPLE & 0xFFFFFF));
 		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
 		drawAvatar(ctx, u.avatarUrl(), x + 8, y + 8, 32, RemoteImages.guiScale(), 0xFF4E5058);
+		if (u.status != null && !"offline".equals(u.status)) {
+			ctx.fill(x + 31, y + 31, x + 42, y + 42, POPUP | 0xFF000000);
+			statusDot(ctx, x + 33, y + 33, u.status);
+		}
 		ctx.drawText(textRenderer, textRenderer.trimToWidth(display, w - 52), x + 46, y + 25, WHITE, false);
 		ctx.drawText(textRenderer, textRenderer.trimToWidth(handle, w - 52), x + 46, y + 35, MUTED, false);
 		int ty = y + 48;
-		if (nickNote != null) {
-			ctx.drawText(textRenderer, textRenderer.trimToWidth(nickNote, w - 16), x + 8, ty, MUTED, false);
+		for (int i = 0; i < lines.size(); i++) {
+			ctx.drawText(textRenderer, lines.get(i), x + 8, ty, colors.get(i), false);
 			ty += LINE;
-		}
-		ctx.drawText(textRenderer, textRenderer.trimToWidth(since, w - 16), x + 8, ty, MUTED, false);
-		ty += LINE;
-		if (!roleLines.isEmpty()) {
-			ty += 2;
-			ctx.drawText(textRenderer, "Roles", x + 8, ty, WHITE, false);
-			ty += LINE;
-			for (OrderedText line : roleLines) {
-				ctx.drawText(textRenderer, line, x + 8, ty, TEXT, false);
-				ty += LINE;
-			}
 		}
 		int bx = x + 8, by = y + h - 16;
-		if (dm != null) {
-			smallButton(ctx, bx, by, "Message", mouseX, mouseY, () -> openChat(dm));
+		if (!isMe) {
+			smallButton(ctx, bx, by, "Message", mouseX, mouseY, () -> {
+				profileUser = null;
+				discord.openDm(u, this::openChat);
+			});
 			bx += textRenderer.getWidth("Message") + 10;
+			String fr = rel == null || rel == 2 ? "Add Friend" : rel == 3 ? "Accept" : rel == 4 ? "Pending" : null;
+			if (fr != null && !"Pending".equals(fr)) {
+				boolean accept = rel != null && rel == 3;
+				smallButton(ctx, bx, by, fr, mouseX, mouseY, () -> {
+					if (accept)
+						discord.acceptFriend(u, err -> actionError = err);
+					else if (u.username != null)
+						discord.addFriend(u.username, err -> actionError = err == null ? null : "Couldn't add friend: " + err);
+				});
+				bx += textRenderer.getWidth(fr) + 10;
+			} else if ("Pending".equals(fr)) {
+				ctx.drawText(textRenderer, "Pending", bx, by + 2, MUTED, false);
+				bx += textRenderer.getWidth("Pending") + 10;
+			}
 		}
-		if (canMention) {
+		if (canMention && bx + textRenderer.getWidth("Mention") < x + w - 4) {
 			smallButton(ctx, bx, by, "Mention", mouseX, mouseY, () -> {
 				chosenMentions.put(u.username, u.id);
 				input.write("@" + u.username + " ");
@@ -1223,8 +2224,8 @@ public final class DiscordScreen extends Screen {
 			});
 			bx += textRenderer.getWidth("Mention") + 10;
 		}
-		if (u.username != null)
-			smallButton(ctx, bx, by, "Copy name", mouseX, mouseY, () -> {
+		if (u.username != null && bx + textRenderer.getWidth("Copy") < x + w - 4)
+			smallButton(ctx, bx, by, "Copy", mouseX, mouseY, () -> {
 				MinecraftClient.getInstance().keyboard.setClipboard(u.username);
 				profileUser = null;
 			});
@@ -1236,7 +2237,7 @@ public final class DiscordScreen extends Screen {
 	private void updateSuggestions() {
 		suggestions.clear();
 		sugStart = -1;
-		if (open == null || mentionsOpen || !input.visible || !canSendHere())
+		if (open == null || !chatShown() || !input.visible || !canSendHere() || editing != null)
 			return;
 		String text = input.getText();
 		int cur = Math.min(input.getCursor(), text.length());
@@ -1362,9 +2363,33 @@ public final class DiscordScreen extends Screen {
 
 	private void renderInput(DrawContext ctx, int mouseX, int mouseY, int x0, int x1) {
 		int y = inputY();
+		int bar = editing != null || replyingTo != null ? 14 : 0;
+		if (bar > 0) {
+			int by = y - 14;
+			Glass.panel(ctx, x0 + 6, by, x1 - 6, y - 1, 0x60000000);
+			String text;
+			if (editing != null) {
+				text = "Editing message  -  Enter to save, Esc to cancel";
+			} else {
+				DGuild g = guildOf(open);
+				text = "Replying to " + (replyingTo.author == null ? "someone" : g != null ? g.nameOf(replyingTo.author) : replyingTo.author.name());
+			}
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(text, x1 - x0 - 90), x0 + 12, by + 3, MUTED, false);
+			int cx = x1 - 12 - 8;
+			smallButton(ctx, cx, by + 1, "x", mouseX, mouseY, this::cancelEditReply);
+			if (replyingTo != null) {
+				String ping = replyPing ? "@ ON" : "@ OFF";
+				int pw = textRenderer.getWidth(ping) + 6;
+				smallButton(ctx, cx - pw - 4, by + 1, ping, mouseX, mouseY, () -> replyPing = !replyPing);
+			}
+		}
+		if (actionError != null) {
+			int ey = y - bar - 12;
+			ctx.drawText(textRenderer, textRenderer.trimToWidth(actionError, x1 - x0 - 20), x0 + 10, ey, RED, false);
+		}
 		if (attachment != null || attachmentStatus != null) {
-			int ay = y - 40;
-			Glass.panel(ctx, x0 + 6, ay, x1 - 6, y - 2, INPUT_BG);
+			int ay = y - 40 - bar;
+			Glass.panel(ctx, x0 + 6, ay, x1 - 6, ay + 38, INPUT_BG);
 			if (attachment != null) {
 				ctx.drawText(textRenderer, "Picture: " + attachment.filename() + "  (" + attachment.width() + "x" + attachment.height() + ", "
 						+ (attachment.bytes().length / 1024) + " KB)", x0 + 12, ay + 8, TEXT, false);
@@ -1490,10 +2515,23 @@ public final class DiscordScreen extends Screen {
 		if (!canSendHere())
 			return;
 		String text = Emojis.fromShortcodes(applyMentions(input.getText().trim()));
+		actionError = null;
+		if (editing != null) { // save the edit
+			DMessage m = editing;
+			DChannel c = open;
+			if (text.isEmpty()) { // empty edit = delete, like Discord
+				discord.delete(c, m, err -> actionError = err == null ? null : "Couldn't delete: " + err);
+			} else if (!text.equals(m.content)) {
+				discord.edit(c, m, text, err -> actionError = err == null ? null : "Couldn't edit: " + err);
+			}
+			cancelEditReply();
+			return;
+		}
 		if (text.isEmpty() && attachment == null)
 			return;
 		PastedImage img = attachment;
-		discord.send(open, text, img == null ? null : img.bytes(), img == null ? null : img.filename());
+		discord.send(open, text, img == null ? null : img.bytes(), img == null ? null : img.filename(), replyingTo, replyPing);
+		replyingTo = null;
 		input.setText("");
 		chosenMentions.clear();
 		suggestions.clear();
@@ -1575,22 +2613,53 @@ public final class DiscordScreen extends Screen {
 	@Override
 	public boolean mouseClicked(Click click, boolean doubled) {
 		double mx = click.x(), my = click.y();
+		boolean in = loggedIn() && viewingImage == null;
+		// Bottom-right corner: resize the window.
+		if (click.button() == 0 && in && mx >= wx1 - 8 && mx < wx1 && my >= wy1 - 8 && my < wy1) {
+			drag = Drag.RESIZE;
+			dragX = (int) mx;
+			dragY = (int) my;
+			dragW = wx1 - wx0;
+			dragH = wy1 - wy0;
+			return true;
+		}
 		// Newest first: things drawn on top (pop-ups, the profile card) get the click.
 		if (click.button() == 0)
 			for (int i = buttons.size() - 1; i >= 0; i--) {
 				Btn b = buttons.get(i);
-				if (b.over(mx, my)) {
+				if (b.over(mx, my) && b.action() != null) {
 					b.action().run();
 					return true;
 				}
 			}
+		// Right click: menus (messages, servers).
+		if (click.button() == 1 && in)
+			for (int i = buttons.size() - 1; i >= 0; i--) {
+				Btn b = buttons.get(i);
+				if (b.over(mx, my)) {
+					if (b.right() != null) {
+						b.right().run();
+						return true;
+					}
+					if (b.action() != null)
+						break; // something else is on top here
+				}
+			}
+		// Top bar of the window: drag to move it.
+		if (click.button() == 0 && in && messageMenu == null && profileUser == null && !searchOpen
+				&& mx >= wx0 && mx < wx1 && my >= wy0 && my < wy0 + HEAD) {
+			drag = Drag.MOVE;
+			dragX = (int) mx - wx0;
+			dragY = (int) my - wy0;
+			return true;
+		}
 		if (viewingImage != null) {
 			viewingImage = null;
 			return true;
 		}
 		// Click outside a picker closes it.
-		if (emojiPicker || shotPicker || settingsOpen) {
-			emojiPicker = shotPicker = settingsOpen = false;
+		if (emojiPicker || shotPicker) {
+			emojiPicker = shotPicker = false;
 		}
 		return super.mouseClicked(click, doubled);
 	}
@@ -1605,8 +2674,10 @@ public final class DiscordScreen extends Screen {
 			listScroll -= verticalAmount * (guild != null ? CH_ROW * 2 : ROW);
 		else if (membersVisible() && mouseX >= chatX1())
 			memberScroll -= verticalAmount * 20;
-		else if (mentionsOpen)
+		else if (pane == Pane.MENTIONS)
 			mentionsScroll -= verticalAmount * LINE * 3;
+		else if (!chatShown())
+			paneScroll -= verticalAmount * LINE * 3;
 		else
 			chatScroll += verticalAmount * LINE * 3;
 		return true;
@@ -1629,12 +2700,42 @@ public final class DiscordScreen extends Screen {
 			viewingImage = null;
 			return true;
 		}
-		if ((emojiPicker || shotPicker || settingsOpen) && key == GLFW.GLFW_KEY_ESCAPE) {
-			emojiPicker = shotPicker = settingsOpen = false;
+		if ((emojiPicker || shotPicker) && key == GLFW.GLFW_KEY_ESCAPE) {
+			emojiPicker = shotPicker = false;
 			return true;
 		}
 		if (profileUser != null && key == GLFW.GLFW_KEY_ESCAPE) {
 			profileUser = null;
+			return true;
+		}
+		if (messageMenu != null && key == GLFW.GLFW_KEY_ESCAPE) {
+			messageMenu = null;
+			return true;
+		}
+		// Server search: Enter goes to the first match, Esc closes it.
+		if (searchOpen && loggedIn()) {
+			if (key == GLFW.GLFW_KEY_ESCAPE) {
+				searchOpen = false;
+				updateFocus();
+				return true;
+			}
+			if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
+				List<DGuild> r = searchResults();
+				searchOpen = false;
+				if (!r.isEmpty())
+					selectGuild(r.get(0));
+				updateFocus();
+				return true;
+			}
+			return super.keyPressed(input);
+		}
+		// Friends -> Add: Enter sends the request.
+		if (pane == Pane.FRIENDS && friendTab == 3 && loggedIn() && (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER)) {
+			sendFriendRequest();
+			return true;
+		}
+		if ((editing != null || replyingTo != null) && key == GLFW.GLFW_KEY_ESCAPE && suggestions.isEmpty()) {
+			cancelEditReply();
 			return true;
 		}
 		// @ suggestions: arrows to pick, Tab / Enter to insert, Esc to hide.
@@ -1661,8 +2762,8 @@ public final class DiscordScreen extends Screen {
 				}
 			}
 		}
-		if (mentionsOpen && key == GLFW.GLFW_KEY_ESCAPE && loggedIn()) {
-			toggleMentions();
+		if (!chatShown() && key == GLFW.GLFW_KEY_ESCAPE && loggedIn()) {
+			setPane(Pane.CHAT);
 			return true;
 		}
 		// Alt+Up / Alt+Down: previous / next chat in the list.
@@ -1677,7 +2778,7 @@ public final class DiscordScreen extends Screen {
 			}
 			return super.keyPressed(input);
 		}
-		if (open != null && !mentionsOpen) {
+		if (open != null && chatShown()) {
 			if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
 				sendCurrent();
 				return true;
@@ -1691,13 +2792,16 @@ public final class DiscordScreen extends Screen {
 				chatScroll += (msgBottom() - msgTop()) * 0.8;
 				return true;
 			}
+			if (key == GLFW.GLFW_KEY_UP && !altDown() && editLast())
+				return true;
 			if (key == GLFW.GLFW_KEY_PAGE_DOWN) {
 				chatScroll -= (msgBottom() - msgTop()) * 0.8;
 				return true;
 			}
 		}
 		// The open key closes the window again (unless you're typing).
-		if (dev.adyzs0.igdiscord.IgDiscord.openKey.matchesKey(input) && (open == null || this.input.getText().isEmpty())) {
+		if (dev.adyzs0.igdiscord.IgDiscord.openKey.matchesKey(input) && (open == null || this.input.getText().isEmpty())
+				&& getFocused() != friendField && getFocused() != searchField) {
 			close();
 			return true;
 		}
