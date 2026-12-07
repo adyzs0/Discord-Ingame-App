@@ -18,8 +18,14 @@ Discord using Java's built-in networking - no browser, no extra libraries.
 - **Members** button (group chats and server channels) opens the member list on the right.
 - Click a name or picture for their profile: status, custom status, what they're playing / listening to, bio,
   pronouns, roles, plus Message / Add Friend / Mention / Copy.
-- **Messages:** hover one and press **...** (or right click it) for Edit, Reply, Copy Text, Mark Unread, Mention and
-  Delete, plus Save Picture. A message that couldn't be sent gets **Retry Send** and **Delete (unsend)** in the same
+- **Messages:** hover one and press **...** (or right click it) for Edit, Reply, Add Reaction, Pin, Copy Text, Mark
+  Unread, Mention and Delete, plus Save Picture. Click a reaction to add / remove yours, right click it to see who
+  reacted. Click a reply's preview to jump to the original message.
+- **Chat ... menu** (top right of a chat): Search Messages (words and/or `from:username`, this channel or the whole
+  server; click a result to jump there), Pinned Messages, Mute / Unmute, Mark As Read.
+- Links are clickable (Minecraft asks before opening them) and show previews; files show their type and size - click
+  to save them to Downloads. Date lines between days, a red **NEW** line where your unread messages start, "... is
+  typing", and what you were typing is kept per chat. A message that couldn't be sent gets **Retry Send** and **Delete (unsend)** in the same
   menu. **Up arrow** in an empty box edits your last message. Replies show what they answer; the @ ON / OFF button
   picks whether the person is pinged.
 - Type **@** for suggestions with names and pictures: arrows + Tab/Enter to pick, Esc to hide.
@@ -28,10 +34,13 @@ Discord using Java's built-in networking - no browser, no extra libraries.
 - **Ctrl+V** pastes a picture (what Screenshot Fixer copies, or any copied picture / file), or press **+** to pick a
   recent screenshot or **Browse files...** for any file up to 10 MB. Big pictures are turned into JPG to fit.
 - Click a picture to view it big, with **Copy picture** (paste it anywhere), **Save to Downloads** and **Copy link**.
-- Glass pop-up + chime when someone messages you (or mentions you in a server) while the chat is closed. Your own
-  sound: put `notification.wav` in `config/igdiscord/`.
-- **Settings** (bottom left), in sections: Notifications (pop-ups, sound, volume slider), Appearance (accent colour,
-  background, blur, menu button), Window (reset), Discord Status, Account.
+- Glass pop-ups + chime for DMs, group chats and server mentions - pick which ones, the corner and how long they
+  stay in Settings → Notifications. Muted chats stay quiet. Your own sound: put `notification.wav` in
+  `config/igdiscord/`. The **_** button (top right) hides the window; you stay connected.
+- **Emoji picker** with search, your recent emojis and the server's own emojis; type `:fi` in the box for suggestions.
+- **@ Mentions** has **Read all pings**.
+- **Settings** (bottom left), in sections: Notifications (pop-ups, sound, volume, which chats, corner, duration),
+  Appearance (accent colour, background, compact chat, blur, menu button), Window (reset), Discord Status, Account.
 - Discord button on the title screen and pause menu (left of the top button), besides the U key.
 - Incoming calls show a pop-up - joining calls isn't supported (see below).
 - Your Discord status shows **Playing Minecraft**. "Show server name and address" adds where you play.
