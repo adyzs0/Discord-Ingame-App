@@ -182,6 +182,8 @@ public final class Store {
 			g.icon = Json.str(props, "icon");
 		if (props.has("owner_id"))
 			g.ownerId = Json.str(props, "owner_id");
+		if (o.has("member_count"))
+			g.memberCount = Json.integer(o, "member_count");
 		if (o.has("roles") && o.get("roles").isJsonArray()) {
 			g.roles.clear();
 			for (JsonElement e : o.getAsJsonArray("roles"))

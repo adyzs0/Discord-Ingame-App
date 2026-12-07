@@ -83,6 +83,27 @@ public record PastedImage(byte[] bytes, String filename, int width, int height) 
 		}
 	}
 
+	/**
+	 * Any file chosen with "Browse files": pictures as above, anything else as it is (width / height 0). Null if it
+	 * can't be read or is over Discord's 10 MB limit.
+	 */
+	public static PastedImage anyFile(File file) {
+		PastedImage img = fromFile(file);
+		if (img != null)
+			return img;
+		try {
+			if (!file.isFile() || file.length() > FileTools.MAX_UPLOAD)
+				return null;
+			return new PastedImage(Files.readAllBytes(file.toPath()), file.getName(), 0, 0);
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+
+	public boolean isPicture() {
+		return width > 0 && height > 0;
+	}
+
 	private static PastedImage encode(BufferedImage img, String baseName) throws Exception {
 		ByteArrayOutputStream png = new ByteArrayOutputStream();
 		ImageIO.write(img, "png", png);

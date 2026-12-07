@@ -7,8 +7,10 @@ Discord using Java's built-in networking - no browser, no extra libraries.
 - **Move** the window by dragging its top bar, **resize** it from the bottom-right corner. Every list has a scroll
   bar with ▴ ▾ buttons (no mouse wheel needed).
 - Far left: **DM** (DMs + friends), **@** (messages that mention you), **⌕** (find a server by name) and your servers
-  in the same order and folders as in Discord. Click a folder to open it. **Right click a server to pin it** to the
-  top (or use ★ in the search). White pill = unread, red number = mentions.
+  in the same order and folders as in Discord. Click a folder to open it. White pill = unread, red number = mentions.
+- **Right click a server** (or click its name at the top of the channel list) for its info - members, owner, when
+  it was made, your nickname and roles - and Mark As Read, Mute, Pin To Top, Copy Server ID and Leave Server
+  (asks twice).
 - Click a server to see its categories, text channels and voice channels with who's in them (click a category to
   fold it). Channels you can't see are hidden, and the box is locked where you can't talk.
 - **Friends** (top of your DM list): online, all, pending requests (accept / ignore / cancel) and Add Friend by
@@ -17,17 +19,19 @@ Discord using Java's built-in networking - no browser, no extra libraries.
 - Click a name or picture for their profile: status, custom status, what they're playing / listening to, bio,
   pronouns, roles, plus Message / Add Friend / Mention / Copy.
 - **Messages:** hover one and press **...** (or right click it) for Edit, Reply, Copy Text, Mark Unread, Mention and
-  Delete. **Up arrow** in an empty box edits your last message. Replies show what they answer; the @ ON / OFF button
+  Delete, plus Save Picture. A message that couldn't be sent gets **Retry Send** and **Delete (unsend)** in the same
+  menu. **Up arrow** in an empty box edits your last message. Replies show what they answer; the @ ON / OFF button
   picks whether the person is pinged.
 - Type **@** for suggestions with names and pictures: arrows + Tab/Enter to pick, Esc to hide.
 - **Alt+Up / Alt+Down** jumps to the previous / next chat in the list.
 - Emojis show as pictures (click the 😀 button or type `:fire:`).
 - **Ctrl+V** pastes a picture (what Screenshot Fixer copies, or any copied picture / file), or press **+** to pick a
-  recent screenshot. Big pictures are turned into JPG to fit Discord's 10 MB limit.
+  recent screenshot or **Browse files...** for any file up to 10 MB. Big pictures are turned into JPG to fit.
+- Click a picture to view it big, with **Copy picture** (paste it anywhere), **Save to Downloads** and **Copy link**.
 - Glass pop-up + chime when someone messages you (or mentions you in a server) while the chat is closed. Your own
   sound: put `notification.wav` in `config/igdiscord/`.
-- **Settings** (bottom left): pop-ups, sound and volume, accent colour, background (light glass / glass / solid),
-  blur, menu button, window reset, Discord status options, log out.
+- **Settings** (bottom left), in sections: Notifications (pop-ups, sound, volume slider), Appearance (accent colour,
+  background, blur, menu button), Window (reset), Discord Status, Account.
 - Discord button on the title screen and pause menu (left of the top button), besides the U key.
 - Incoming calls show a pop-up - joining calls isn't supported (see below).
 - Your Discord status shows **Playing Minecraft**. "Show server name and address" adds where you play.

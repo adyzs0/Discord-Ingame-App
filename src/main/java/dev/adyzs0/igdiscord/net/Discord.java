@@ -537,6 +537,12 @@ public final class Discord {
 		local.content = content == null ? "" : content;
 		local.nonce = nonce;
 		local.pending = true;
+		// Kept so a failed message can be sent again (Retry).
+		local.retryText = content;
+		local.retryImage = image;
+		local.retryFilename = filename;
+		local.retryReply = replyTo;
+		local.retryPing = pingReply;
 		local.time = java.time.OffsetDateTime.now();
 		c.messages.add(local);
 
@@ -579,7 +585,7 @@ public final class Discord {
 			ByteArrayOutputStream body = new ByteArrayOutputStream();
 			String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n"
 					+ payload + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + filename
-					+ "\"\r\nContent-Type: " + (filename.endsWith(".jpg") ? "image/jpeg" : "image/png") + "\r\n\r\n";
+					+ "\"\r\nContent-Type: " + contentType(filename) + "\r\n\r\n";
 			body.writeBytes(head.getBytes(StandardCharsets.UTF_8));
 			body.writeBytes(image);
 			body.writeBytes(("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
@@ -587,15 +593,41 @@ public final class Discord {
 					.timeout(Duration.ofSeconds(90))
 					.header("Content-Type", "multipart/form-data; boundary=" + boundary)
 					.POST(HttpRequest.BodyPublishers.ofByteArray(body.toByteArray())).build();
-			local.content = local.content.isEmpty() ? "[sending picture...]" : local.content + "  [+ picture]";
+			String what = contentType(filename).startsWith("image/") ? "picture" : "file";
+			local.content = local.content.isEmpty() ? "[sending " + what + "...]" : local.content + "  [+ " + what + "]";
 		}
 		call(req).whenComplete((res, err) -> MinecraftClient.getInstance().execute(() -> {
 			if (err != null || res.statusCode() >= 300) {
 				local.failed = true;
 				local.pending = false;
 				local.content = local.content + "   (not sent" + (res != null ? " - " + reason(res) : "") + ")";
+			} else {
+				local.retryImage = null; // sent: no need to keep the file
 			}
 		}));
+	}
+
+	/** Sends a failed message again (from its "..." menu). */
+	public void retry(DChannel c, DMessage failed) {
+		c.messages.remove(failed);
+		send(c, failed.retryText, failed.retryImage, failed.retryFilename, failed.retryReply, failed.retryPing);
+	}
+
+	private static String contentType(String filename) {
+		String f = filename == null ? "" : filename.toLowerCase(java.util.Locale.ROOT);
+		if (f.endsWith(".jpg") || f.endsWith(".jpeg"))
+			return "image/jpeg";
+		if (f.endsWith(".png"))
+			return "image/png";
+		if (f.endsWith(".gif"))
+			return "image/gif";
+		if (f.endsWith(".webp"))
+			return "image/webp";
+		if (f.endsWith(".mp4"))
+			return "video/mp4";
+		if (f.endsWith(".txt") || f.endsWith(".log"))
+			return "text/plain";
+		return "application/octet-stream";
 	}
 
 	private static String reason(HttpResponse<String> res) {
@@ -781,6 +813,46 @@ public final class Discord {
 				}
 			done.accept(path == null ? null : "mp:" + path);
 		}));
+	}
+
+	// ---------------------------------------------------------------- server actions
+
+	/** Marks every unread channel of a server as read. */
+	public void markGuildRead(DGuild g) {
+		JsonArray states = new JsonArray();
+		for (DChannel c : g.channels)
+			if (!c.isCategory() && c.lastMessageId != null && (c.hasUnread() || c.mentions > 0)) {
+				JsonObject st = new JsonObject();
+				st.addProperty("channel_id", c.id);
+				st.addProperty("message_id", c.lastMessageId);
+				st.addProperty("read_state_type", 0);
+				states.add(st);
+				c.lastReadId = c.lastMessageId;
+				c.unread = 0;
+				c.mentions = 0;
+			}
+		if (states.isEmpty() || token == null)
+			return;
+		JsonObject body = new JsonObject();
+		body.add("read_states", states);
+		act(jsonRequest("POST", "/read-states/ack-bulk", body.toString()), null);
+	}
+
+	/** Mutes / unmutes a server's notifications (same setting as in Discord). */
+	public void setGuildMuted(DGuild g, boolean muted, java.util.function.Consumer<String> done) {
+		boolean old = g.muted;
+		g.muted = muted;
+		act(jsonRequest("PATCH", "/users/@me/guilds/" + g.id + "/settings", "{\"muted\":" + muted + "}"), err -> {
+			if (err != null)
+				g.muted = old;
+			if (done != null)
+				done.accept(err);
+		});
+	}
+
+	/** Leaves a server (Discord then sends GUILD_DELETE, which removes it here). */
+	public void leaveGuild(DGuild g, java.util.function.Consumer<String> done) {
+		act(jsonRequest("DELETE", "/users/@me/guilds/" + g.id, "{\"lurking\":false}"), done);
 	}
 
 	/** Loads Discord's "recent mentions" list (messages that mention you, newest first). */
