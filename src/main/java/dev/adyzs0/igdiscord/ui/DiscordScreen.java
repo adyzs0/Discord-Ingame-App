@@ -49,12 +49,13 @@ import java.util.regex.Pattern;
  * pictures (Ctrl+V pastes what Screenshot Fixer copied, or pick a recent screenshot) and @ suggestions.
  */
 public final class DiscordScreen extends Screen {
-	// Discord-like colours
-	private static final int BG = 0xF0313338, SIDEBAR = 0xF02B2D31, HEADER = 0xFF26272B, INPUT_BG = 0xFF383A40,
-			HOVER = 0x22FFFFFF, SELECTED = 0x40FFFFFF, TEXT = 0xFFDBDEE1, MUTED = 0xFF949BA4, WHITE = 0xFFFFFFFF,
-			BLURPLE = 0xFF5865F2, RED = 0xFFF23F43, GREEN = 0xFF23A55A, YELLOW = 0xFFF0B232, BORDER = 0xFF1E1F22;
+	// Dark glass: translucent panels over a blurred game, faint light edges, blurple accents.
+	private static final int BG = 0xB4141519, SIDEBAR = 0x50000000, HEADER = 0x38000000, INPUT_BG = 0x48000000,
+			HOVER = 0x16FFFFFF, SELECTED = 0x385865F2, TEXT = 0xFFDBDEE1, MUTED = 0xFF949BA4, WHITE = 0xFFFFFFFF,
+			BLURPLE = 0xFF5865F2, RED = 0xFFF23F43, GREEN = 0xFF23A55A, YELLOW = 0xFFF0B232, BORDER = 0x30FFFFFF,
+			DIVIDER = 0x14FFFFFF, POPUP = 0xEC111215;
 	private static final int ROW = 24, HEAD = 20, INPUT_H = 22, EMOJI = 9, LINE = 11, RAIL = 28, CH_ROW = 16, MEM_W = 110,
-			RAIL_BG = 0xF01E1F22;
+			RAIL_BG = 0x70000000;
 	private static final Pattern MENTION = Pattern.compile("<@!?(\\d+)>"), ROLE_MENTION = Pattern.compile("<@&(\\d+)>"),
 			CHANNEL_MENTION = Pattern.compile("<#(\\d+)>");
 	private static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH);
@@ -95,7 +96,7 @@ public final class DiscordScreen extends Screen {
 	private Boolean placeholderCanSend;
 	private PastedImage attachment;
 	private String attachmentStatus;
-	private boolean emojiPicker, shotPicker;
+	private boolean emojiPicker, shotPicker, settingsOpen;
 	private DMessage.Image viewingImage;
 	private final List<Btn> buttons = new ArrayList<>();
 	private final Map<DMessage, Layout> layouts = new HashMap<>();
@@ -238,8 +239,11 @@ public final class DiscordScreen extends Screen {
 
 	@Override
 	public void renderBackground(DrawContext ctx, int mouseX, int mouseY, float delta) {
-		// Plain dim instead of the blur (the blur is heavy on weak GPUs).
-		ctx.fill(0, 0, width, height, 0x88000000);
+		// Frosted glass: the game's own blur (one pass), or just a dim when Blur is off. On the title screen the
+		// vanilla background also draws the panorama.
+		if (Config.get().blur || client == null || client.world == null)
+			super.renderBackground(ctx, mouseX, mouseY, delta);
+		ctx.fillGradient(0, 0, width, height, 0x50000000, 0x78000000);
 	}
 
 	@Override
@@ -293,11 +297,12 @@ public final class DiscordScreen extends Screen {
 	private void renderLogin(DrawContext ctx, int mouseX, int mouseY) {
 		int cx = width / 2, cy = height / 2;
 		int x0 = cx - 130, y0 = cy - 62, x1 = cx + 130, y1 = cy + 64;
-		ctx.fill(x0, y0, x1, y1, BG);
-		outline(ctx, x0, y0, x1, y1, BORDER);
+		glassPanel(ctx, x0, y0, x1, y1);
+		ctx.fill(x0 + 20, y0, x1 - 20, y0 + 1, 0xA05865F2);
 		center(ctx, "Log in to Discord", cx, y0 + 10, WHITE);
 		center(ctx, "Paste your Discord token (Ctrl+V) and press Enter", cx, y0 + 26, MUTED);
-		ctx.fill(cx - 112, cy - 8, cx + 112, cy + 14, INPUT_BG);
+		Glass.panel(ctx, cx - 112, cy - 8, cx + 112, cy + 14, INPUT_BG);
+		Glass.edge(ctx, cx - 112, cy - 8, cx + 112, cy + 14, tokenField.isFocused() ? 0x805865F2 : DIVIDER);
 		String err = discord.status() == Discord.Status.BAD_TOKEN ? discord.error() : null;
 		if (err != null)
 			center(ctx, err, cx, cy + 20, RED);
@@ -319,15 +324,18 @@ public final class DiscordScreen extends Screen {
 		int x0 = px0(), y0 = py0(), x1 = px1(), y1 = py1(), rx1 = railX1(), sx1 = chatX0(), cx1 = chatX1();
 		if (guild != null && !store.guilds.containsKey(guild.id)) // you left that server
 			selectHome();
-		ctx.fill(x0, y0, rx1, y1, RAIL_BG);
+		Glass.panel(ctx, x0, y0, x1, y1, BG);
+		ctx.fill(x0 + 1, y0 + 1, rx1, y1 - 1, RAIL_BG);
 		ctx.fill(rx1, y0, sx1, y1, SIDEBAR);
-		ctx.fill(sx1, y0, x1, y1, BG);
-		outline(ctx, x0, y0, x1, y1, BORDER);
+		ctx.fillGradient(x0 + 1, y0 + 1, x1 - 1, y0 + 40, 0x10FFFFFF, 0x00FFFFFF);
+		ctx.fill(rx1, y0, rx1 + 1, y1, DIVIDER);
+		ctx.fill(sx1, y0, sx1 + 1, y1, DIVIDER);
+		Glass.edge(ctx, x0, y0, x1, y1, BORDER);
 
 		renderRail(ctx, mouseX, mouseY, x0, y0, y1);
 
 		// Sidebar header + status
-		ctx.fill(rx1, y0, sx1, y0 + HEAD, HEADER);
+		ctx.fill(rx1 + 1, y0 + HEAD - 1, sx1, y0 + HEAD, DIVIDER);
 		int dot = switch (discord.status()) {
 			case ONLINE -> store.me != null ? GREEN : YELLOW;
 			case CONNECTING -> YELLOW;
@@ -342,14 +350,11 @@ public final class DiscordScreen extends Screen {
 		else
 			renderList(ctx, mouseX, mouseY, rx1, y0 + HEAD, sx1, y1 - 16);
 
-		// Sidebar footer: pop-ups toggle + log out
+		// Sidebar footer: settings + log out
 		int fy = y1 - 16;
-		ctx.fill(rx1, fy, sx1, y1, HEADER);
-		Config cfg = Config.get();
-		smallButton(ctx, rx1 + 4, fy + 3, "Pop-ups: " + (cfg.notifications ? "on" : "off"), mouseX, mouseY, () -> {
-			cfg.notifications = !cfg.notifications;
-			cfg.save();
-		});
+		ctx.fill(rx1 + 1, fy, sx1, y1 - 1, HEADER);
+		ctx.fill(rx1 + 1, fy, sx1, fy + 1, DIVIDER);
+		smallButton(ctx, rx1 + 4, fy + 3, "Settings", mouseX, mouseY, () -> settingsOpen = !settingsOpen);
 		smallButton(ctx, sx1 - 4 - textRenderer.getWidth("Log out") - 6, fy + 3, "Log out", mouseX, mouseY, () -> {
 			TokenStore.delete();
 			discord.logout();
@@ -362,16 +367,20 @@ public final class DiscordScreen extends Screen {
 		});
 
 		// Chat header
-		ctx.fill(sx1, y0, x1, y0 + HEAD, HEADER);
+		ctx.fill(sx1 + 1, y0 + HEAD - 1, x1 - 1, y0 + HEAD, DIVIDER);
 		if (mentionsOpen) {
 			ctx.drawText(textRenderer, "@ Mentions", sx1 + 8, y0 + 6, WHITE, false);
 			smallButton(ctx, x1 - 6 - textRenderer.getWidth("Refresh") - 6, y0 + 4, "Refresh", mouseX, mouseY, discord::loadMentions);
 			renderMentions(ctx, mouseX, mouseY, sx1, y0 + HEAD, x1, y1);
+			if (settingsOpen)
+				renderSettings(ctx, mouseX, mouseY, rx1, fy);
 			return;
 		}
 		if (open == null) {
 			String hint = store.me == null ? "Loading your chats..." : guild != null ? "Pick a channel on the left" : "Pick a chat on the left";
 			center(ctx, hint, (sx1 + x1) / 2, (y0 + y1) / 2 - 4, MUTED);
+			if (settingsOpen)
+				renderSettings(ctx, mouseX, mouseY, rx1, fy);
 			return;
 		}
 		int titleMax = x1 - sx1 - 12;
@@ -401,6 +410,48 @@ public final class DiscordScreen extends Screen {
 		if (shotPicker)
 			renderShotPicker(ctx, mouseX, mouseY, sx1);
 		renderSuggestions(ctx, mouseX, mouseY, sx1);
+		if (settingsOpen)
+			renderSettings(ctx, mouseX, mouseY, rx1, fy);
+	}
+
+	/** Little settings card above the footer: pop-ups, sound, blur, menu button. */
+	private void renderSettings(DrawContext ctx, int mouseX, int mouseY, int x0, int footerY) {
+		Config cfg = Config.get();
+		String[] labels = {
+				"Pop-ups: " + (cfg.notifications ? "on" : "off"),
+				"Sound: " + (cfg.sound ? "on" : "off"),
+				"Volume: " + Math.round(cfg.soundVolume * 100) + "%",
+				"Glass blur: " + (cfg.blur ? "on" : "off"),
+				"Menu button: " + (cfg.menuButton ? "on" : "off"),
+		};
+		Runnable[] actions = {
+				() -> cfg.notifications = !cfg.notifications,
+				() -> cfg.sound = !cfg.sound,
+				() -> cfg.soundVolume = cfg.soundVolume >= 0.99f ? 0.1f : Math.min(1f, Math.round(cfg.soundVolume * 10 + 1) / 10f),
+				() -> cfg.blur = !cfg.blur,
+				() -> cfg.menuButton = !cfg.menuButton,
+		};
+		int w = 0;
+		for (String l : labels)
+			w = Math.max(w, textRenderer.getWidth(l));
+		w += 16;
+		int h = labels.length * 13 + 8, bx = x0 + 4, by1 = footerY - 2, by0 = by1 - h;
+		Glass.panel(ctx, bx, by0, bx + w, by1, POPUP);
+		Glass.edge(ctx, bx, by0, bx + w, by1, BORDER);
+		for (int i = 0; i < labels.length; i++) {
+			int ry = by0 + 4 + i * 13;
+			boolean over = mouseX >= bx && mouseX < bx + w && mouseY >= ry && mouseY < ry + 13;
+			if (over)
+				ctx.fill(bx + 2, ry, bx + w - 2, ry + 13, HOVER);
+			ctx.drawText(textRenderer, labels[i], bx + 8, ry + 3, over ? WHITE : TEXT, false);
+			Runnable a = actions[i];
+			buttons.add(new Btn(bx, ry, bx + w, ry + 13, () -> {
+				a.run();
+				cfg.save();
+				if (a == actions[1] && cfg.sound || a == actions[2])
+					Chime.preview();
+			}));
+		}
 	}
 
 	// ---------------------------------------------------------------- server column (far left)
@@ -480,8 +531,8 @@ public final class DiscordScreen extends Screen {
 		if (railTip == null || railTip.isEmpty())
 			return;
 		int x = railX1() + 4, w = textRenderer.getWidth(railTip) + 8;
-		ctx.fill(x, railTipY - 3, x + w, railTipY + 10, 0xF0111214);
-		outline(ctx, x, railTipY - 3, x + w, railTipY + 10, BORDER);
+		Glass.panel(ctx, x, railTipY - 3, x + w, railTipY + 10, POPUP);
+		Glass.edge(ctx, x, railTipY - 3, x + w, railTipY + 10, BORDER);
 		ctx.drawText(textRenderer, railTip, x + 4, railTipY, WHITE, false);
 	}
 
@@ -499,10 +550,11 @@ public final class DiscordScreen extends Screen {
 				continue;
 			DChannel c = list.get(i);
 			boolean hover = mouseX >= x0 && mouseX < x1 && mouseY >= y && mouseY < y + ROW && mouseY >= top && mouseY < bottom;
-			if (isViewing(c))
-				ctx.fill(x0 + 3, y + 1, x1 - 3, y + ROW - 1, SELECTED);
-			else if (hover)
-				ctx.fill(x0 + 3, y + 1, x1 - 3, y + ROW - 1, HOVER);
+			if (isViewing(c)) {
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, SELECTED);
+				ctx.fill(x0 + 1, y + 6, x0 + 2, y + ROW - 6, WHITE);
+			} else if (hover)
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + ROW - 1, HOVER);
 			drawAvatar(ctx, c.iconUrl(), x0 + 7, y + 4, 16, scale, c.isGroup() ? BLURPLE : 0xFF4E5058);
 			boolean unread = c.hasUnread() && !isViewing(c);
 			String count = unread && c.unread > 0 ? (c.unread > 99 ? "99+" : String.valueOf(c.unread)) : null;
@@ -561,9 +613,9 @@ public final class DiscordScreen extends Screen {
 			boolean viewing = isViewing(c);
 			boolean unread = !viewing && !c.muted && c.hasUnread();
 			if (viewing)
-				ctx.fill(x0 + 3, y + 1, x1 - 3, y + CH_ROW - 1, SELECTED);
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + CH_ROW - 1, SELECTED);
 			else if (hover)
-				ctx.fill(x0 + 3, y + 1, x1 - 3, y + CH_ROW - 1, HOVER);
+				Glass.panel(ctx, x0 + 3, y + 1, x1 - 3, y + CH_ROW - 1, HOVER);
 			if (unread)
 				ctx.fill(x0, y + 5, x0 + 2, y + 11, WHITE);
 			int nameMax = x1 - x0 - 14 - (c.mentions > 0 ? 16 : 0);
@@ -994,7 +1046,7 @@ public final class DiscordScreen extends Screen {
 				if (g == null && m.guildId != null)
 					g = store.guilds.get(m.guildId);
 				boolean hover = mouseX >= x0 && mouseX < x1 && mouseY >= y && mouseY < y + h - 4 && mouseY >= top && mouseY < bottom;
-				ctx.fill(x0 + 4, y, x1 - 4, y + h - 4, hover ? 0xFF2E3035 : 0xFF2B2D31);
+				Glass.panel(ctx, x0 + 4, y, x1 - 4, y + h - 4, hover ? 0x28FFFFFF : 0x30000000);
 				String where = (c != null ? "#" + c.title() : "#unknown") + (g != null ? "  -  " + g.name : "");
 				ctx.drawText(textRenderer, textRenderer.trimToWidth(where, x1 - x0 - 16), x0 + 8, y + 3, 0xFF80848E, false);
 				int ty = y + 14;
@@ -1014,8 +1066,8 @@ public final class DiscordScreen extends Screen {
 	// ---------------------------------------------------------------- member list (right)
 
 	private void renderMembers(DrawContext ctx, int mouseX, int mouseY, int x0, int top, int x1, int bottom) {
-		ctx.fill(x0, top, x1, bottom, SIDEBAR);
-		ctx.fill(x0, top, x0 + 1, bottom, BORDER);
+		ctx.fill(x0, top, x1 - 1, bottom - 1, SIDEBAR);
+		ctx.fill(x0, top, x0 + 1, bottom - 1, DIVIDER);
 		DGuild g = guildOf(open);
 		// Rows: a String is a group header, a DUser is a person.
 		List<Object> rows = new ArrayList<>();
@@ -1072,7 +1124,7 @@ public final class DiscordScreen extends Screen {
 						case "dnd" -> RED;
 						default -> 0xFF80848E;
 					};
-					ctx.fill(x0 + 17, y + 13, x0 + 23, y + 19, SIDEBAR);
+					ctx.fill(x0 + 17, y + 13, x0 + 23, y + 19, 0xFF1A1B1F);
 					ctx.fill(x0 + 18, y + 14, x0 + 22, y + 18, sc);
 				}
 				boolean isOwner = u.id.equals(owner);
@@ -1133,9 +1185,9 @@ public final class DiscordScreen extends Screen {
 		buttons.add(new Btn(x, y, x + w, y + h, () -> {
 		}));
 
-		ctx.fill(x, y, x + w, y + h, 0xF8111214);
-		ctx.fill(x, y, x + w, y + 22, BLURPLE);
-		outline(ctx, x, y, x + w, y + h, BORDER);
+		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
+		ctx.fillGradient(x + 1, y + 1, x + w - 1, y + 22, 0xA05865F2, 0x405865F2);
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
 		drawAvatar(ctx, u.avatarUrl(), x + 8, y + 8, 32, RemoteImages.guiScale(), 0xFF4E5058);
 		ctx.drawText(textRenderer, textRenderer.trimToWidth(display, w - 52), x + 46, y + 25, WHITE, false);
 		ctx.drawText(textRenderer, textRenderer.trimToWidth(handle, w - 52), x + 46, y + 35, MUTED, false);
@@ -1260,8 +1312,8 @@ public final class DiscordScreen extends Screen {
 		DGuild g = guildOf(open);
 		int w = 190, rowH = 14, h = suggestions.size() * rowH + 16;
 		int bx = x0 + 6, y1 = msgBottom() - 2, y0 = y1 - h;
-		ctx.fill(bx, y0, bx + w, y1, 0xFF232428);
-		outline(ctx, bx, y0, bx + w, y1, BORDER);
+		Glass.panel(ctx, bx, y0, bx + w, y1, POPUP);
+		Glass.edge(ctx, bx, y0, bx + w, y1, BORDER);
 		ctx.drawText(textRenderer, "MEMBERS" + (sugQuery.isEmpty() ? "" : " MATCHING @" + sugQuery), bx + 5, y0 + 4, 0xFF80848E, false);
 		int scale = RemoteImages.guiScale();
 		for (int i = 0; i < suggestions.size(); i++) {
@@ -1310,7 +1362,7 @@ public final class DiscordScreen extends Screen {
 		int y = inputY();
 		if (attachment != null || attachmentStatus != null) {
 			int ay = y - 40;
-			ctx.fill(x0 + 6, ay, x1 - 6, y - 2, 0xFF2B2D31);
+			Glass.panel(ctx, x0 + 6, ay, x1 - 6, y - 2, INPUT_BG);
 			if (attachment != null) {
 				ctx.drawText(textRenderer, "Picture: " + attachment.filename() + "  (" + attachment.width() + "x" + attachment.height() + ", "
 						+ (attachment.bytes().length / 1024) + " KB)", x0 + 12, ay + 8, TEXT, false);
@@ -1320,7 +1372,8 @@ public final class DiscordScreen extends Screen {
 				ctx.drawText(textRenderer, attachmentStatus, x0 + 12, ay + 15, MUTED, false);
 			}
 		}
-		ctx.fill(x0 + 6, y, x1 - 6, y + INPUT_H, INPUT_BG);
+		Glass.panel(ctx, x0 + 6, y, x1 - 6, y + INPUT_H, INPUT_BG);
+		Glass.edge(ctx, x0 + 6, y, x1 - 6, y + INPUT_H, input.isFocused() ? 0x605865F2 : DIVIDER);
 		iconButton(ctx, x0 + 9, y + 4, "+", mouseX, mouseY, () -> {
 			shotPicker = !shotPicker;
 			emojiPicker = false;
@@ -1343,8 +1396,8 @@ public final class DiscordScreen extends Screen {
 		int cols = 12, cell = 16, rows = (all.size() + cols - 1) / cols;
 		int w = cols * cell + 8, h = Math.min(rows * cell + 20, inputY() - msgTop() - 8);
 		int x0 = x1 - 8 - w, y1 = inputY() - 4, y0 = y1 - h;
-		ctx.fill(x0, y0, x0 + w, y1, 0xFF232428);
-		outline(ctx, x0, y0, x0 + w, y1, BORDER);
+		Glass.panel(ctx, x0, y0, x0 + w, y1, POPUP);
+		Glass.edge(ctx, x0, y0, x0 + w, y1, BORDER);
 		int scale = RemoteImages.guiScale();
 		String hoverName = null;
 		ctx.enableScissor(x0, y0 + 4, x0 + w, y1 - 14);
@@ -1387,8 +1440,8 @@ public final class DiscordScreen extends Screen {
 		int rows = Math.max(1, (shots.size() + cols - 1) / cols);
 		int w = cols * (tw + gap) + gap, h = rows * (th + gap) + gap + 14;
 		int bx = x0 + 8, y1 = inputY() - 4, y0 = Math.max(msgTop() + 2, y1 - h);
-		ctx.fill(bx, y0, bx + w, y1, 0xFF232428);
-		outline(ctx, bx, y0, bx + w, y1, BORDER);
+		Glass.panel(ctx, bx, y0, bx + w, y1, POPUP);
+		Glass.edge(ctx, bx, y0, bx + w, y1, BORDER);
 		ctx.drawText(textRenderer, shots.isEmpty() ? "No screenshots yet (F2)" : "Recent screenshots - click to attach", bx + 4, y0 + 4, MUTED, false);
 		int scale = RemoteImages.guiScale();
 		for (int i = 0; i < shots.size(); i++) {
@@ -1479,6 +1532,12 @@ public final class DiscordScreen extends Screen {
 		ctx.drawText(textRenderer, s, cx - textRenderer.getWidth(s) / 2, y, color, false);
 	}
 
+	private static void glassPanel(DrawContext ctx, int x0, int y0, int x1, int y1) {
+		Glass.panel(ctx, x0, y0, x1, y1, BG);
+		ctx.fillGradient(x0 + 1, y0 + 1, x1 - 1, y0 + 30, 0x10FFFFFF, 0x00FFFFFF);
+		Glass.edge(ctx, x0, y0, x1, y1, BORDER);
+	}
+
 	private static void outline(DrawContext ctx, int x0, int y0, int x1, int y1, int color) {
 		ctx.fill(x0, y0, x1, y0 + 1, color);
 		ctx.fill(x0, y1 - 1, x1, y1, color);
@@ -1488,7 +1547,8 @@ public final class DiscordScreen extends Screen {
 
 	private void button(DrawContext ctx, int x0, int y0, int x1, int y1, String label, int mx, int my, Runnable action) {
 		boolean over = mx >= x0 && mx < x1 && my >= y0 && my < y1;
-		ctx.fill(x0, y0, x1, y1, over ? 0xFF4752C4 : BLURPLE);
+		Glass.panel(ctx, x0, y0, x1, y1, over ? 0xFF6D79F6 : BLURPLE);
+		ctx.fillGradient(x0 + 1, y0 + 1, x1 - 1, (y0 + y1) / 2, 0x20FFFFFF, 0x00FFFFFF);
 		center(ctx, label, (x0 + x1) / 2, y0 + (y1 - y0 - 8) / 2, WHITE);
 		buttons.add(new Btn(x0, y0, x1, y1, action));
 	}
@@ -1496,15 +1556,15 @@ public final class DiscordScreen extends Screen {
 	private void smallButton(DrawContext ctx, int x, int y, String label, int mx, int my, Runnable action) {
 		int w = textRenderer.getWidth(label) + 6;
 		boolean over = mx >= x && mx < x + w && my >= y && my < y + 11;
-		ctx.fill(x, y, x + w, y + 11, over ? 0xFF4E5058 : 0xFF3A3C42);
+		Glass.panel(ctx, x, y, x + w, y + 11, over ? 0x40FFFFFF : 0x20FFFFFF);
 		ctx.drawText(textRenderer, label, x + 3, y + 2, over ? WHITE : TEXT, false);
 		buttons.add(new Btn(x, y, x + w, y + 11, action));
 	}
 
 	private void iconButton(DrawContext ctx, int x, int y, String label, int mx, int my, Runnable action) {
 		boolean over = mx >= x && mx < x + 14 && my >= y && my < y + 14;
-		ctx.fill(x, y, x + 14, y + 14, over ? 0xFFB5BAC1 : 0xFF80848E);
-		center(ctx, label, x + 7, y + 3, 0xFF383A40);
+		Glass.panel(ctx, x, y, x + 14, y + 14, over ? 0x60FFFFFF : 0x30FFFFFF);
+		center(ctx, label, x + 7, y + 3, WHITE);
 		buttons.add(new Btn(x, y, x + 14, y + 14, action));
 	}
 
@@ -1527,8 +1587,8 @@ public final class DiscordScreen extends Screen {
 			return true;
 		}
 		// Click outside a picker closes it.
-		if (emojiPicker || shotPicker) {
-			emojiPicker = shotPicker = false;
+		if (emojiPicker || shotPicker || settingsOpen) {
+			emojiPicker = shotPicker = settingsOpen = false;
 		}
 		return super.mouseClicked(click, doubled);
 	}
@@ -1567,8 +1627,8 @@ public final class DiscordScreen extends Screen {
 			viewingImage = null;
 			return true;
 		}
-		if ((emojiPicker || shotPicker) && key == GLFW.GLFW_KEY_ESCAPE) {
-			emojiPicker = shotPicker = false;
+		if ((emojiPicker || shotPicker || settingsOpen) && key == GLFW.GLFW_KEY_ESCAPE) {
+			emojiPicker = shotPicker = settingsOpen = false;
 			return true;
 		}
 		if (profileUser != null && key == GLFW.GLFW_KEY_ESCAPE) {

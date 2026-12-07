@@ -4,6 +4,7 @@ import dev.adyzs0.igdiscord.net.DChannel;
 import dev.adyzs0.igdiscord.net.DMessage;
 import dev.adyzs0.igdiscord.net.Discord;
 import dev.adyzs0.igdiscord.ui.DiscordScreen;
+import dev.adyzs0.igdiscord.ui.MenuButton;
 import dev.adyzs0.igdiscord.ui.Notify;
 import dev.adyzs0.igdiscord.util.TokenStore;
 import net.fabricmc.api.ClientModInitializer;
@@ -28,6 +29,7 @@ public final class IgDiscord implements ClientModInitializer {
 		openKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.igdiscord.open", InputUtil.Type.KEYSYM,
 				GLFW.GLFW_KEY_U, KeyBinding.Category.create(Identifier.of("igdiscord", "main"))));
 
+		MenuButton.register();
 		Discord.INSTANCE.store.listeners.add(IgDiscord::onMessage);
 		if (cfg.connectOnStart) {
 			String saved = TokenStore.load();
