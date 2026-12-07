@@ -343,8 +343,8 @@ public final class DiscordScreen extends Screen {
 		boolean login = !loggedIn();
 		input.visible = !login && open != null && chatShown();
 		input.active = input.visible;
-		tokenField.visible = login;
-		tokenField.active = login;
+		tokenField.visible = login && qr == null;
+		tokenField.active = tokenField.visible;
 		boolean friendsAdd = !login && pane == Pane.FRIENDS && friendTab == 3;
 		friendField.visible = friendField.active = friendsAdd;
 		searchField.visible = searchField.active = !login && searchOpen;
@@ -375,6 +375,10 @@ public final class DiscordScreen extends Screen {
 
 	@Override
 	public void removed() {
+		if (qr != null) { // closing the window stops the QR login
+			qr.cancel();
+			qr = null;
+		}
 		store.viewing = null;
 		RemoteImages.clearLarge();
 		layouts.clear();
@@ -390,7 +394,7 @@ public final class DiscordScreen extends Screen {
 		trackDrag(mouseX, mouseY);
 		boolean login = !loggedIn();
 		railTip = null;
-		if (tokenField.visible != login || input.visible != (!login && open != null && chatShown())
+		if (tokenField.visible != (login && qr == null) || input.visible != (!login && open != null && chatShown())
 				|| searchField.visible != (!login && searchOpen) || friendField.visible != (!login && pane == Pane.FRIENDS && friendTab == 3)
 				|| msgSearchField.visible != (!login && pane == Pane.SEARCH && !searchOpen)
 				|| emojiField.visible != (!login && emojiPicker && (reactTarget != null || (chatShown() && open != null))))
@@ -414,7 +418,9 @@ public final class DiscordScreen extends Screen {
 				discord.typing(open);
 			lastTypedText = typed;
 		}
-		if (login)
+		if (login && qr != null)
+			renderQrLogin(ctx, mouseX, mouseY);
+		else if (login)
 			renderLogin(ctx, mouseX, mouseY);
 		else {
 			renderChat(ctx, mouseX, mouseY);
@@ -453,6 +459,102 @@ public final class DiscordScreen extends Screen {
 			center(ctx, err, cx, cy + 20, RED);
 		button(ctx, cx - 40, cy + 32, cx + 40, cy + 46, "Log in", mouseX, mouseY, this::doLogin);
 		center(ctx, "Saved only on this PC, locked with Windows encryption.", cx, y1 - 12, 0xFF6D6F78);
+		// Other way in: scan a QR code with the Discord app (no token to copy).
+		String qrLabel = "Log in with QR code instead";
+		int qw = textRenderer.getWidth(qrLabel) + 14;
+		boolean over = mouseX >= cx - qw / 2 && mouseX < cx + qw / 2 && mouseY >= y1 + 6 && mouseY < y1 + 20;
+		Glass.panel(ctx, cx - qw / 2, y1 + 6, cx + qw / 2, y1 + 20, over ? 0x60000000 | (BLURPLE & 0xFFFFFF) : 0x40000000);
+		Glass.edge(ctx, cx - qw / 2, y1 + 6, cx + qw / 2, y1 + 20, BLURPLE);
+		center(ctx, qrLabel, cx, y1 + 9, WHITE);
+		buttons.add(new Btn(cx - qw / 2, y1 + 6, cx + qw / 2, y1 + 20, this::startQr));
+	}
+
+	// ---------------------------------------------------------------- QR code login
+
+	private dev.adyzs0.igdiscord.net.QrLogin qr;
+	private String qrMatrixFor;
+	private com.google.zxing.common.BitMatrix qrMatrix;
+
+	private void startQr() {
+		if (qr != null)
+			qr.cancel();
+		qr = new dev.adyzs0.igdiscord.net.QrLogin(token -> {
+			TokenStore.save(token);
+			discord.login(token);
+			qr = null;
+			updateFocus();
+		});
+		qr.start();
+		updateFocus();
+	}
+
+	private void stopQr() {
+		if (qr != null)
+			qr.cancel();
+		qr = null;
+		updateFocus();
+	}
+
+	private void renderQrLogin(DrawContext ctx, int mouseX, int mouseY) {
+		dev.adyzs0.igdiscord.net.QrLogin q = qr;
+		int cx = width / 2, cy = height / 2;
+		int x0 = cx - 130, y0 = cy - 100, x1 = cx + 130, y1 = cy + 100;
+		glassPanel(ctx, x0, y0, x1, y1);
+		ctx.fill(x0 + 20, y0, x1 - 20, y0 + 1, 0xA05865F2);
+		center(ctx, "Log in with QR code", cx, y0 + 10, WHITE);
+		int box = 120, bx = cx - box / 2, by = y0 + 26;
+		switch (q.state) {
+			case CONNECTING -> center(ctx, "Getting a code from Discord...", cx, by + box / 2 - 4, MUTED);
+			case WAITING -> {
+				drawQr(ctx, q.qrText, bx, by, box);
+				center(ctx, "Discord app on your phone: Settings ->", cx, by + box + 8, TEXT);
+				center(ctx, "Scan QR Code, then point it here", cx, by + box + 19, TEXT);
+			}
+			case SCANNED, LOGGING_IN, DONE -> {
+				if (q.userAvatarUrl != null)
+					drawAvatar(ctx, q.userAvatarUrl, cx - 20, by + 20, 40, RemoteImages.guiScale(), 0xFF4E5058);
+				else
+					ctx.fill(cx - 20, by + 20, cx + 20, by + 60, BLURPLE);
+				center(ctx, q.userName != null ? q.userName : "", cx, by + 68, WHITE);
+				center(ctx, q.state == dev.adyzs0.igdiscord.net.QrLogin.State.SCANNED ? "Tap \"Yes, log me in\" on your phone" : "Logging in...", cx, by + 84, TEXT);
+			}
+			case FAILED -> {
+				for (OrderedText line : textRenderer.wrapLines(Text.literal(q.error == null ? "Something went wrong" : q.error), 220)) {
+					int lw = textRenderer.getWidth(line);
+					ctx.drawText(textRenderer, line, cx - lw / 2, by + 40, RED, false);
+					by += LINE;
+				}
+				button(ctx, cx - 45, y0 + 26 + 70, cx + 45, y0 + 26 + 84, "New code", mouseX, mouseY, this::startQr);
+			}
+		}
+		button(ctx, cx - 45, y1 - 22, cx + 45, y1 - 8, "Use a token", mouseX, mouseY, this::stopQr);
+	}
+
+	/** Black squares on white, sharp at any size. The code is made once per text. */
+	private void drawQr(DrawContext ctx, String text, int x, int y, int size) {
+		if (text == null)
+			return;
+		if (!text.equals(qrMatrixFor)) {
+			try {
+				java.util.Map<com.google.zxing.EncodeHintType, Object> hints = new java.util.EnumMap<>(com.google.zxing.EncodeHintType.class);
+				hints.put(com.google.zxing.EncodeHintType.MARGIN, 0);
+				hints.put(com.google.zxing.EncodeHintType.ERROR_CORRECTION, com.google.zxing.qrcode.decoder.ErrorCorrectionLevel.M);
+				qrMatrix = new com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0, hints);
+				qrMatrixFor = text;
+			} catch (Exception e) {
+				qrMatrix = null;
+				return;
+			}
+		}
+		com.google.zxing.common.BitMatrix m = qrMatrix;
+		if (m == null)
+			return;
+		int n = m.getWidth(), cell = Math.max(1, (size - 8) / n), real = cell * n, ox = x + (size - real) / 2, oy = y + (size - real) / 2;
+		ctx.fill(ox - 4, oy - 4, ox + real + 4, oy + real + 4, 0xFFFFFFFF); // quiet zone
+		for (int r = 0; r < n; r++)
+			for (int c = 0; c < n; c++)
+				if (m.get(c, r))
+					ctx.fill(ox + c * cell, oy + r * cell, ox + (c + 1) * cell, oy + (r + 1) * cell, 0xFF000000);
 	}
 
 	private void doLogin() {
@@ -4178,6 +4280,10 @@ public final class DiscordScreen extends Screen {
 			return true;
 		}
 		if (!loggedIn()) {
+			if (qr != null && key == GLFW.GLFW_KEY_ESCAPE) { // back to the token box
+				stopQr();
+				return true;
+			}
 			if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
 				doLogin();
 				return true;
