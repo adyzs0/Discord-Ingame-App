@@ -30,6 +30,10 @@ public final class DChannel {
 	/** Cached result of {@link DGuild#permissions} (valid while permStamp == the server's permVersion). */
 	public long permCache;
 	public int permStamp = -1;
+	/** Showing older messages around a jump target: the newest ones aren't loaded ("Jump to present"). */
+	public boolean detached;
+	/** Who is typing here: user id -> when it stops showing (ms). */
+	public final java.util.Map<String, Long> typing = new java.util.HashMap<>();
 	/** Why history couldn't load (e.g. no access), or null. */
 	public String historyError;
 

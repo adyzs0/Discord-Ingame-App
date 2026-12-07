@@ -37,6 +37,14 @@ public final class Config {
 	public int accent = 0, opacity = 1;
 	/** Servers pinned to the top of the server column. */
 	public java.util.List<String> pinnedGuilds = new java.util.ArrayList<>();
+	/** Which chats pop up: DMs, group chats, server mentions; group chats only when they mention you. */
+	public boolean notifyDMs = true, notifyGroups = true, notifyServers = true, groupMentionsOnly = false;
+	/** Pop-up corner (0 top right, 1 top left, 2 bottom right, 3 bottom left) and how long it stays (seconds). */
+	public int hudCorner = 0, hudSeconds = 5;
+	/** Tighter chat: no pictures next to names, less space between messages. */
+	public boolean compactChat = false;
+	/** Last emojis you used (shortcode, or "<:name:id>" for server emojis), newest first. */
+	public java.util.List<String> recentEmojis = new java.util.ArrayList<>();
 	/** Connect when the game starts (otherwise when you first open the chat). */
 	public boolean connectOnStart = true;
 
@@ -51,6 +59,10 @@ public final class Config {
 				instance = new Config();
 			if (instance.pinnedGuilds == null)
 				instance.pinnedGuilds = new java.util.ArrayList<>();
+			if (instance.recentEmojis == null)
+				instance.recentEmojis = new java.util.ArrayList<>();
+			if (instance.hudSeconds <= 0)
+				instance.hudSeconds = 5;
 			if (instance.statusAppId == null)
 				instance.statusAppId = "";
 			instance.save();

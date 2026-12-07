@@ -149,19 +149,25 @@ public final class Store {
 		for (JsonElement e : entries) {
 			if (!e.isJsonObject())
 				continue;
-			JsonObject o = e.getAsJsonObject();
-			DGuild g = guilds.get(Json.str(o, "guild_id"));
-			if (g == null)
-				continue;
-			g.muted = o.has("muted") && !o.get("muted").isJsonNull() && o.get("muted").getAsBoolean();
-			if (o.has("channel_overrides") && o.get("channel_overrides").isJsonArray())
-				for (JsonElement ce : o.getAsJsonArray("channel_overrides")) {
-					JsonObject co = ce.getAsJsonObject();
-					DChannel c = guildChannels.get(Json.str(co, "channel_id"));
-					if (c != null)
-						c.muted = co.has("muted") && !co.get("muted").isJsonNull() && co.get("muted").getAsBoolean();
-				}
+			guildSetting(e.getAsJsonObject());
 		}
+	}
+
+	/** One server's notification settings (guild_id null = your DMs and group chats). Also USER_GUILD_SETTINGS_UPDATE. */
+	public void guildSetting(JsonObject o) {
+		String gid = Json.str(o, "guild_id");
+		DGuild g = gid == null ? null : guilds.get(gid);
+		if (gid != null && g == null)
+			return;
+		if (g != null)
+			g.muted = o.has("muted") && !o.get("muted").isJsonNull() && o.get("muted").getAsBoolean();
+		if (o.has("channel_overrides") && o.get("channel_overrides").isJsonArray())
+			for (JsonElement ce : o.getAsJsonArray("channel_overrides")) {
+				JsonObject co = ce.getAsJsonObject();
+				DChannel c = find(Json.str(co, "channel_id"));
+				if (c != null)
+					c.muted = co.has("muted") && !co.get("muted").isJsonNull() && co.get("muted").getAsBoolean();
+			}
 	}
 
 	// ---------------------------------------------------------------- servers
@@ -198,6 +204,8 @@ public final class Store {
 			for (JsonElement e : o.getAsJsonArray("members"))
 				if (e.isJsonObject())
 					member(g, e.getAsJsonObject());
+		if (o.has("emojis") && o.get("emojis").isJsonArray())
+			emojis(g, o.getAsJsonArray("emojis"));
 		if (o.has("voice_states") && o.get("voice_states").isJsonArray()) {
 			g.voice.clear();
 			for (JsonElement e : o.getAsJsonArray("voice_states"))
@@ -208,6 +216,101 @@ public final class Store {
 				}
 		}
 		return g;
+	}
+
+	/** A server's emojis (from GUILD_CREATE or GUILD_EMOJIS_UPDATE). */
+	public void emojis(DGuild g, JsonArray arr) {
+		g.emojis.clear();
+		for (JsonElement e : arr) {
+			if (!e.isJsonObject())
+				continue;
+			JsonObject em = e.getAsJsonObject();
+			boolean available = !em.has("available") || em.get("available").isJsonNull() || em.get("available").getAsBoolean();
+			if (available && Json.str(em, "id") != null && Json.str(em, "name") != null)
+				g.emojis.add(new DGuild.Emoji(Json.str(em, "id"), Json.str(em, "name"), em.has("animated") && em.get("animated").getAsBoolean()));
+		}
+	}
+
+	public void emojisUpdate(JsonObject o) {
+		DGuild g = guilds.get(Json.str(o, "guild_id"));
+		if (g != null && o.has("emojis"))
+			emojis(g, o.getAsJsonArray("emojis"));
+	}
+
+	// ---------------------------------------------------------------- reactions, typing, jumping
+
+	/** MESSAGE_REACTION_ADD / REMOVE / REMOVE_ALL / REMOVE_EMOJI. */
+	public void reaction(String t, JsonObject o) {
+		DChannel c = find(Json.str(o, "channel_id"));
+		DMessage m = c == null ? null : c.byId(Json.str(o, "message_id"));
+		if (m == null)
+			return;
+		if ("MESSAGE_REACTION_REMOVE_ALL".equals(t)) {
+			m.reactions.clear();
+			return;
+		}
+		JsonObject emoji = o.has("emoji") && o.get("emoji").isJsonObject() ? o.getAsJsonObject("emoji") : null;
+		if (emoji == null)
+			return;
+		DMessage.Reaction r = null;
+		for (DMessage.Reaction x : m.reactions)
+			if (x.same(emoji))
+				r = x;
+		if ("MESSAGE_REACTION_REMOVE_EMOJI".equals(t)) {
+			if (r != null)
+				m.reactions.remove(r);
+			return;
+		}
+		boolean mine = me != null && me.id.equals(Json.str(o, "user_id"));
+		if ("MESSAGE_REACTION_ADD".equals(t)) {
+			if (r == null) {
+				r = new DMessage.Reaction(Json.str(emoji, "name"), Json.str(emoji, "id"), emoji.has("animated") && emoji.get("animated").getAsBoolean());
+				m.reactions.add(r);
+			}
+			if (!(mine && r.me)) // our own click already counted it
+				r.count++;
+			if (mine)
+				r.me = true;
+		} else if (r != null) {
+			if (!(mine && !r.me))
+				r.count--;
+			if (mine)
+				r.me = false;
+			if (r.count <= 0)
+				m.reactions.remove(r);
+		}
+	}
+
+	/** TYPING_START: shows "... is typing" for 10 seconds (or until they send). */
+	public void typing(JsonObject o) {
+		DChannel c = find(Json.str(o, "channel_id"));
+		String uid = Json.str(o, "user_id");
+		if (c == null || uid == null || (me != null && me.id.equals(uid)))
+			return;
+		if (o.has("member") && o.get("member").isJsonObject() && c.isGuild()) {
+			DGuild g = guilds.get(c.guildId);
+			if (g != null) {
+				JsonObject mem = o.getAsJsonObject("member");
+				if (!mem.has("user") && !mem.has("user_id"))
+					mem.addProperty("user_id", uid);
+				member(g, mem);
+			}
+		}
+		users.computeIfAbsent(uid, DUser::new);
+		c.typing.put(uid, System.currentTimeMillis() + 10_000);
+	}
+
+	/** Messages around one message (for jumping to a reply or a search result). Newer ones aren't loaded then. */
+	public void around(DChannel c, JsonArray arr) {
+		List<DMessage> loaded = new ArrayList<>();
+		for (int i = arr.size() - 1; i >= 0; i--)
+			loaded.add(DMessage.from(arr.get(i).getAsJsonObject(), this));
+		c.messages.clear();
+		c.messages.addAll(loaded);
+		c.historyLoaded = true;
+		c.loadingHistory = false;
+		c.noMoreHistory = false;
+		c.detached = true;
 	}
 
 	/** VOICE_STATE_UPDATE: someone joined / left / moved voice channels in a server. */
@@ -354,6 +457,15 @@ public final class Store {
 		if ((bio == null || bio.isEmpty()) && o.has("user") && o.get("user").isJsonObject())
 			bio = Json.str(o.getAsJsonObject("user"), "bio");
 		u.bio = bio == null || bio.isBlank() ? null : bio;
+		JsonObject uo = o.has("user") && o.get("user").isJsonObject() ? o.getAsJsonObject("user") : null;
+		String banner = up != null && up.has("banner") ? Json.str(up, "banner") : null;
+		if (banner == null && uo != null)
+			banner = Json.str(uo, "banner");
+		u.banner = banner;
+		int color = up != null ? Json.integer(up, "accent_color") : 0;
+		if (color == 0 && uo != null)
+			color = Json.integer(uo, "accent_color");
+		u.bannerColor = color;
 		String pr = up != null ? Json.str(up, "pronouns") : null;
 		u.pronouns = pr == null || pr.isBlank() ? null : pr;
 		if (o.has("user") && o.get("user").isJsonObject())
@@ -597,7 +709,9 @@ public final class Store {
 		// Replace our own "sending..." copy.
 		if (m.nonce != null)
 			c.messages.removeIf(old -> old.pending && m.nonce.equals(old.nonce));
-		if (c.historyLoaded && c.byId(m.id) == null)
+		if (m.author != null)
+			c.typing.remove(m.author.id);
+		if (c.historyLoaded && !c.detached && c.byId(m.id) == null)
 			c.messages.add(m);
 		c.lastMessageId = m.id;
 		if (mine || channelId.equals(viewing))
@@ -624,7 +738,9 @@ public final class Store {
 		boolean mine = me != null && m.author != null && me.id.equals(m.author.id);
 		if (m.nonce != null)
 			c.messages.removeIf(old -> old.pending && m.nonce.equals(old.nonce));
-		if (c.historyLoaded && c.byId(m.id) == null)
+		if (m.author != null)
+			c.typing.remove(m.author.id);
+		if (c.historyLoaded && !c.detached && c.byId(m.id) == null)
 			c.messages.add(m);
 		c.lastMessageId = m.id;
 		if (mine || channelId.equals(viewing)) {
@@ -699,12 +815,14 @@ public final class Store {
 		if (older) {
 			c.messages.addAll(0, loaded);
 		} else {
-			// Keep messages that arrived while loading.
+			boolean wasDetached = c.detached;
+			c.detached = false;
+			// Keep messages that arrived while loading (not the old ones from a jump - those are older).
 			List<DMessage> newer = new ArrayList<>(c.messages);
 			c.messages.clear();
 			c.messages.addAll(loaded);
 			for (DMessage m : newer)
-				if (m.pending || c.byId(m.id) == null)
+				if (m.pending || (!wasDetached && c.byId(m.id) == null))
 					c.messages.add(m);
 		}
 		c.historyLoaded = true;

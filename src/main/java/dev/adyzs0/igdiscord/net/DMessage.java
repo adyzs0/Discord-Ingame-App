@@ -15,7 +15,35 @@ public final class DMessage {
 	}
 
 	/** A non-image file. */
-	public record File(String url, String filename, long size) {
+	public record File(String url, String filename, long size, String type) {
+	}
+
+	/** A link preview (title / description), shown under the message. */
+	public record Embed(String provider, String title, String description, String url) {
+	}
+
+	/** One reaction: the emoji, how many people used it and whether you did. */
+	public static final class Reaction {
+		public final String name, id;
+		public final boolean animated;
+		public int count;
+		public boolean me;
+
+		public Reaction(String name, String id, boolean animated) {
+			this.name = name;
+			this.id = id;
+			this.animated = animated;
+		}
+
+		/** "name:id" for server emojis, the emoji itself otherwise (what Discord's reaction URLs want). */
+		public String key() {
+			return id != null ? name + ":" + id : name;
+		}
+
+		public boolean same(JsonObject emoji) {
+			String eid = Json.str(emoji, "id");
+			return eid != null ? eid.equals(id) : id == null && java.util.Objects.equals(name, Json.str(emoji, "name"));
+		}
 	}
 
 	public String id;
@@ -30,6 +58,11 @@ public final class DMessage {
 	public String nonce;
 	public final List<Image> images = new ArrayList<>();
 	public final List<File> files = new ArrayList<>();
+	public final List<Embed> embeds = new ArrayList<>();
+	public final List<Reaction> reactions = new ArrayList<>();
+	public boolean pinned;
+	/** Id of the message this one replies to (to jump to it). */
+	public String replyId;
 
 	/** The message this one replies to (name + short text), if any. */
 	public DUser replyAuthor;
@@ -49,6 +82,8 @@ public final class DMessage {
 		m.type = o.has("type") && !o.get("type").isJsonNull() ? o.get("type").getAsInt() : 0;
 		m.nonce = Json.str(o, "nonce");
 		m.guildId = Json.str(o, "guild_id");
+		if (o.has("message_reference") && o.get("message_reference").isJsonObject() && (m.type == 19 || o.has("referenced_message")))
+			m.replyId = Json.str(o.getAsJsonObject("message_reference"), "message_id");
 		if (o.has("author") && o.get("author").isJsonObject())
 			m.author = store.user(o.getAsJsonObject("author"));
 		if (o.has("referenced_message") && o.get("referenced_message").isJsonObject()) {
@@ -93,14 +128,34 @@ public final class DMessage {
 				if ((type != null && type.startsWith("image/")) || (w > 0 && h > 0))
 					images.add(new Image(proxy != null ? proxy : Json.str(a, "url"), w, h, Json.str(a, "filename")));
 				else
-					files.add(new File(Json.str(a, "url"), Json.str(a, "filename"), a.has("size") ? a.get("size").getAsLong() : 0));
+					files.add(new File(Json.str(a, "url"), Json.str(a, "filename"), a.has("size") ? a.get("size").getAsLong() : 0, type));
+			}
+		}
+		if (o.has("pinned") && !o.get("pinned").isJsonNull())
+			pinned = o.get("pinned").getAsBoolean();
+		if (o.has("reactions") && o.get("reactions").isJsonArray()) {
+			reactions.clear();
+			for (JsonElement e : o.getAsJsonArray("reactions")) {
+				JsonObject r = e.getAsJsonObject();
+				JsonObject emoji = r.getAsJsonObject("emoji");
+				Reaction re = new Reaction(Json.str(emoji, "name"), Json.str(emoji, "id"), emoji.has("animated") && emoji.get("animated").getAsBoolean());
+				re.count = Json.integer(r, "count");
+				re.me = r.has("me") && r.get("me").getAsBoolean();
+				reactions.add(re);
 			}
 		}
 		if (o.has("embeds") && o.get("embeds").isJsonArray()) {
 			JsonArray embeds = o.getAsJsonArray("embeds");
+			this.embeds.clear();
 			for (JsonElement e : embeds) {
 				JsonObject em = e.getAsJsonObject();
 				String kind = Json.str(em, "type");
+				String title = Json.str(em, "title"), desc = Json.str(em, "description");
+				if (title != null || desc != null) {
+					String provider = em.has("provider") && em.get("provider").isJsonObject() ? Json.str(em.getAsJsonObject("provider"), "name")
+							: em.has("author") && em.get("author").isJsonObject() ? Json.str(em.getAsJsonObject("author"), "name") : null;
+					this.embeds.add(new Embed(provider, title, desc, Json.str(em, "url")));
+				}
 				JsonObject pic = em.has("image") ? em.getAsJsonObject("image") : em.has("thumbnail") ? em.getAsJsonObject("thumbnail") : null;
 				if (pic != null && ("image".equals(kind) || "gifv".equals(kind))) {
 					String proxy = Json.str(pic, "proxy_url");
