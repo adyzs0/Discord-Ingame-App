@@ -20,7 +20,8 @@ A lightweight Discord client for Minecraft 1.21.11 (Fabric). Access your DMs, gr
 
 ⌨️ Controls
 
-Action| Control
+Action | Control
+--- | ---
 Open / Close Discord| "U" (customizable)
 Switch chats| "Alt + ↑ / ↓"
 Edit last message| "↑" in an empty chat box
@@ -39,7 +40,7 @@ Two login options are available:
 
 On Windows, stored tokens are protected using DPAPI. Logging out deletes the saved token.
 
-«Never share your token or QR login information.»
+> Never share your token or QR login information.
 
 🎮 Rich Presence Setup (Optional)
 
@@ -69,5 +70,5 @@ You can also enable server information in your Discord status. Server icons are 
 ---
 
 <p align="center">
-  **Lightweight. No browser. No extra networking libraries.**
+  <b>Lightweight. No browser. No extra networking libraries.</b>
 </p>
