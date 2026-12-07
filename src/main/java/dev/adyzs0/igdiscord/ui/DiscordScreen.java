@@ -1634,6 +1634,7 @@ public final class DiscordScreen extends Screen {
 			if (open != null) // keep what you were typing for when you come back
 				DRAFTS.put(open.id, input.getText());
 			input.setText(DRAFTS.getOrDefault(c.id, ""));
+			lastTypedText = input.getText(); // a restored draft isn't "typing"
 			chosenMentions.clear();
 			// Where the red "NEW" line goes: after the last message you had read.
 			newSinceId = c.hasUnread() ? c.lastReadId : null;
@@ -1729,6 +1730,10 @@ public final class DiscordScreen extends Screen {
 		messageMenu = null;
 		mentionsScroll = paneScroll = 0;
 		emojiPicker = shotPicker = false;
+		reactTarget = null;
+		reactChannel = null;
+		convMenu = false;
+		reactPopup = null;
 		store.viewing = p == Pane.CHAT && open != null ? open.id : null;
 		if (p == Pane.MENTIONS)
 			discord.loadMentions(); // fresh list each time
@@ -1768,11 +1773,11 @@ public final class DiscordScreen extends Screen {
 		openChat(list.get(next));
 	}
 
-	/** Opens the chat a mention is in. */
+	/** Opens the chat a mention is in and scrolls to the message. */
 	private void jumpTo(DMessage m) {
 		DChannel c = store.find(m.channelId);
 		if (c != null)
-			openChat(c);
+			jumpToMessage(c, m.id);
 	}
 
 	// ---------------------------------------------------------------- messages
@@ -2597,7 +2602,7 @@ public final class DiscordScreen extends Screen {
 			int pending = store.incomingRequests();
 			String label = FRIEND_TABS[i] + (i == 2 && pending > 0 ? " (" + pending + ")" : "");
 			int idx = i, w = textRenderer.getWidth(label) + 6;
-			if (tx + w > x1 - 4)
+			if (tx + w > x1 - 24) // leave room for the minimize button
 				break;
 			smallButton(ctx, tx, y0 + 4, label, mx, my, () -> {
 				friendTab = idx;
@@ -3162,7 +3167,10 @@ public final class DiscordScreen extends Screen {
 		if (rel != null && rel == 1)
 			add.accept("Your friend", 0xFF6D6F78);
 
-		int h = 48 + lines.size() * LINE + 22;
+		// Banner: their picture if they have one, else their banner colour, else the accent colour.
+		String bannerUrl = u.bannerUrl();
+		int bh = bannerUrl != null ? 54 : 22, shift = bh - 22;
+		int h = 48 + shift + lines.size() * LINE + 22;
 		int x = Math.max(4, Math.min(profileX + 6, width - w - 4)), y = Math.max(4, Math.min(profileY - 10, height - h - 4));
 
 		// Clicking outside closes it; clicks on the card itself don't reach what's under it.
@@ -3171,17 +3179,28 @@ public final class DiscordScreen extends Screen {
 		}));
 
 		Glass.panel(ctx, x, y, x + w, y + h, POPUP);
-		int banner = 0xA0000000 | (BLURPLE & 0xFFFFFF);
-		ctx.fillGradient(x + 1, y + 1, x + w - 1, y + 22, banner, 0x40000000 | (BLURPLE & 0xFFFFFF));
-		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
-		drawAvatar(ctx, u.avatarUrl(), x + 8, y + 8, 32, RemoteImages.guiScale(), 0xFF4E5058);
-		if (u.status != null && !"offline".equals(u.status)) {
-			ctx.fill(x + 31, y + 31, x + 42, y + 42, POPUP | 0xFF000000);
-			statusDot(ctx, x + 33, y + 33, u.status);
+		int base = u.bannerColor != 0 ? u.bannerColor : BLURPLE & 0xFFFFFF;
+		ctx.fillGradient(x + 1, y + 1, x + w - 1, y + bh, 0xA0000000 | base, 0x40000000 | base);
+		if (bannerUrl != null) {
+			int scale = RemoteImages.guiScale();
+			RemoteImages.Loaded tex = RemoteImages.get(bannerUrl, (w - 2) * scale, (bh - 1) * scale);
+			if (tex != null) {
+				int tw = tex.width() / scale, th = tex.height() / scale;
+				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), x + 1 + (w - 2 - tw) / 2, y + 1 + (bh - 1 - th) / 2, 0f, 0f, tw, th,
+						tex.width(), tex.height(), tex.width(), tex.height());
+			}
 		}
-		ctx.drawText(textRenderer, textRenderer.trimToWidth(display, w - 52), x + 46, y + 25, WHITE, false);
-		ctx.drawText(textRenderer, textRenderer.trimToWidth(handle, w - 52), x + 46, y + 35, MUTED, false);
-		int ty = y + 48;
+		Glass.edge(ctx, x, y, x + w, y + h, BORDER);
+		int ay = y + 8 + shift;
+		ctx.fill(x + 7, ay - 1, x + 41, ay + 33, POPUP | 0xFF000000);
+		drawAvatar(ctx, u.avatarUrl(), x + 8, ay, 32, RemoteImages.guiScale(), 0xFF4E5058);
+		if (u.status != null && !"offline".equals(u.status)) {
+			ctx.fill(x + 31, ay + 23, x + 42, ay + 34, POPUP | 0xFF000000);
+			statusDot(ctx, x + 33, ay + 25, u.status);
+		}
+		ctx.drawText(textRenderer, textRenderer.trimToWidth(display, w - 52), x + 46, y + 25 + shift, WHITE, false);
+		ctx.drawText(textRenderer, textRenderer.trimToWidth(handle, w - 52), x + 46, y + 35 + shift, MUTED, false);
+		int ty = y + 48 + shift;
 		for (int i = 0; i < lines.size(); i++) {
 			ctx.drawText(textRenderer, lines.get(i), x + 8, ty, colors.get(i), false);
 			ty += LINE;

@@ -815,13 +815,14 @@ public final class Store {
 		if (older) {
 			c.messages.addAll(0, loaded);
 		} else {
+			boolean wasDetached = c.detached;
 			c.detached = false;
-			// Keep messages that arrived while loading.
+			// Keep messages that arrived while loading (not the old ones from a jump - those are older).
 			List<DMessage> newer = new ArrayList<>(c.messages);
 			c.messages.clear();
 			c.messages.addAll(loaded);
 			for (DMessage m : newer)
-				if (m.pending || c.byId(m.id) == null)
+				if (m.pending || (!wasDetached && c.byId(m.id) == null))
 					c.messages.add(m);
 		}
 		c.historyLoaded = true;
