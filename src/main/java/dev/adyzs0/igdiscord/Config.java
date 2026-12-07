@@ -27,6 +27,16 @@ public final class Config {
 	 * (or "Singleplayer"). Off by default.
 	 */
 	public boolean showServerInStatus = false;
+	/** Adds your Discord app's picture to the status (needs statusAppId). */
+	public boolean statusPicture = true;
+	/** Your Discord app's Application ID (Developer Portal -> General Information). Not a token. */
+	public String statusAppId = "1538343053272817705";
+	/** Window position and size as a share of the screen (-1 = centred, default size). */
+	public float winX = -1, winY = -1, winW = -1, winH = -1;
+	/** Accent colour and background strength (see Settings -> Look). */
+	public int accent = 0, opacity = 1;
+	/** Servers pinned to the top of the server column. */
+	public java.util.List<String> pinnedGuilds = new java.util.ArrayList<>();
 	/** Connect when the game starts (otherwise when you first open the chat). */
 	public boolean connectOnStart = true;
 
@@ -39,6 +49,10 @@ public final class Config {
 			}
 			if (instance == null)
 				instance = new Config();
+			if (instance.pinnedGuilds == null)
+				instance.pinnedGuilds = new java.util.ArrayList<>();
+			if (instance.statusAppId == null)
+				instance.statusAppId = "";
 			instance.save();
 		}
 		return instance;

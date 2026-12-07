@@ -6,7 +6,9 @@ import net.minecraft.client.network.ServerInfo;
 
 /**
  * Your Discord status: "Playing Minecraft". Only when you turn on "Server in status" does it add where you are -
- * the server's name and address, or "Singleplayer". Checked every 2 seconds and only sent when something changed.
+ * the server's name and address, or "Singleplayer". With your Discord app's id set, it also shows a picture: the
+ * "minecraft" art asset, or the server's icon (fetched from api.mcsrvstat.us) while the server is shown. Checked every
+ * 2 seconds and only sent when something changed.
  */
 public final class Presence {
 	private static final long STARTED = System.currentTimeMillis();
@@ -37,10 +39,32 @@ public final class Presence {
 				}
 			}
 		}
-		String key = d.session() + "|" + d.presenceStatus() + "|" + details + "|" + state;
+		// Pictures need your own Discord app: "minecraft" from its art assets, or the server's icon when it's shown.
+		Config cfg = Config.get();
+		String appId = cfg.statusPicture && cfg.statusAppId != null && cfg.statusAppId.matches("\\d{15,21}") ? cfg.statusAppId : null;
+		String large = appId == null ? null : "minecraft", small = null;
+		if (appId != null && state != null) {
+			String icon = ICONS.get(state);
+			if (icon == null && !ICONS.containsKey(state)) {
+				ICONS.put(state, null); // asked once per server
+				String address = state;
+				d.externalAsset(appId, "https://api.mcsrvstat.us/icon/" + address, path -> {
+					ICONS.put(address, path);
+					lastKey = null; // send again with the picture
+				});
+			}
+			if (icon != null) {
+				large = icon;
+				small = "minecraft";
+			}
+		}
+		String key = d.session() + "|" + d.presenceStatus() + "|" + details + "|" + state + "|" + appId + "|" + large;
 		if (key.equals(lastKey))
 			return;
 		lastKey = key;
-		d.setActivity(details, state, STARTED);
+		d.setActivity(details, state, STARTED, appId, large, small);
 	}
+
+	/** Server address -> its icon as a status picture ("mp:..."), or null while loading / if it failed. */
+	private static final java.util.Map<String, String> ICONS = new java.util.HashMap<>();
 }

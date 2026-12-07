@@ -8,6 +8,13 @@ public final class DUser {
 	public String username;
 	public String globalName;
 	public String avatar;
+	/** online / idle / dnd / offline, or null when Discord hasn't told us (only friends and some server members). */
+	public String status;
+	/** Their custom status text, and what they're doing ("Playing Minecraft", "Listening to Spotify: ..."). */
+	public String customStatus, activity;
+	/** From their profile (loaded when you open it). */
+	public String bio, pronouns;
+	public boolean profileLoaded, profileLoading;
 
 	public DUser(String id) {
 		this.id = id;

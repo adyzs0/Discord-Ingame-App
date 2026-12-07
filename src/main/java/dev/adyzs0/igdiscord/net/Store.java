@@ -30,6 +30,13 @@ public final class Store {
 	public final Map<String, DGuild> guilds = new LinkedHashMap<>();
 	/** Server channels by id. */
 	public final Map<String, DChannel> guildChannels = new HashMap<>();
+	/** Your server folders in Discord's order (a folder with no id is a single loose server). */
+	public record Folder(String id, String name, int color, List<String> guildIds) {
+	}
+
+	public final List<Folder> folders = new ArrayList<>();
+	/** Friends and requests: user id -> 1 friend, 2 blocked, 3 incoming request, 4 outgoing request. */
+	public final Map<String, Integer> relationships = new LinkedHashMap<>();
 	/** Messages that mention you, newest first. */
 	public final List<DMessage> mentionFeed = new ArrayList<>();
 	public boolean mentionsLoaded, mentionsLoading;
@@ -78,6 +85,8 @@ public final class Store {
 		channels.clear();
 		guilds.clear();
 		guildChannels.clear();
+		folders.clear();
+		relationships.clear();
 		mentionFeed.clear();
 		mentionsLoaded = mentionsLoading = false;
 		viewing = null;
@@ -187,7 +196,166 @@ public final class Store {
 			for (JsonElement e : o.getAsJsonArray("members"))
 				if (e.isJsonObject())
 					member(g, e.getAsJsonObject());
+		if (o.has("voice_states") && o.get("voice_states").isJsonArray()) {
+			g.voice.clear();
+			for (JsonElement e : o.getAsJsonArray("voice_states"))
+				if (e.isJsonObject()) {
+					JsonObject v = e.getAsJsonObject();
+					v.addProperty("guild_id", id);
+					voiceState(v);
+				}
+		}
 		return g;
+	}
+
+	/** VOICE_STATE_UPDATE: someone joined / left / moved voice channels in a server. */
+	public void voiceState(JsonObject o) {
+		DGuild g = guilds.get(Json.str(o, "guild_id"));
+		String uid = Json.str(o, "user_id");
+		if (g == null || uid == null)
+			return;
+		if (o.has("member") && o.get("member").isJsonObject())
+			member(g, o.getAsJsonObject("member"));
+		else
+			users.computeIfAbsent(uid, DUser::new);
+		String ch = Json.str(o, "channel_id");
+		if (ch == null)
+			g.voice.remove(uid);
+		else
+			g.voice.put(uid, ch);
+	}
+
+	/** guild_folders from your settings: the server order (and folders) you see in Discord. */
+	public void folders(JsonArray arr) {
+		if (arr == null)
+			return;
+		folders.clear();
+		for (JsonElement e : arr) {
+			if (!e.isJsonObject())
+				continue;
+			JsonObject f = e.getAsJsonObject();
+			List<String> ids = new ArrayList<>();
+			if (f.has("guild_ids"))
+				for (JsonElement id : f.getAsJsonArray("guild_ids"))
+					ids.add(id.getAsString());
+			String fid = f.has("id") && !f.get("id").isJsonNull() ? f.get("id").getAsString() : null;
+			folders.add(new Folder(fid, Json.str(f, "name"), Json.integer(f, "color"), ids));
+		}
+	}
+
+	// ---------------------------------------------------------------- friends and presences
+
+	public void relationships(JsonArray arr) {
+		if (arr == null)
+			return;
+		for (JsonElement e : arr)
+			if (e.isJsonObject())
+				relationshipAdd(e.getAsJsonObject());
+	}
+
+	/** RELATIONSHIP_ADD (and READY's list). */
+	public void relationshipAdd(JsonObject o) {
+		String id = Json.str(o, "id");
+		if (id == null)
+			return;
+		if (o.has("user") && o.get("user").isJsonObject())
+			user(o.getAsJsonObject("user"));
+		else
+			users.computeIfAbsent(id, DUser::new);
+		relationships.put(id, Json.integer(o, "type"));
+	}
+
+	public void relationshipRemove(JsonObject o) {
+		relationships.remove(Json.str(o, "id"));
+	}
+
+	public List<DUser> relationshipUsers(int type) {
+		List<DUser> out = new ArrayList<>();
+		for (Map.Entry<String, Integer> e : relationships.entrySet())
+			if (e.getValue() == type && users.get(e.getKey()) != null)
+				out.add(users.get(e.getKey()));
+		out.sort(Comparator.comparing(u -> u.name().toLowerCase(java.util.Locale.ROOT)));
+		return out;
+	}
+
+	public int incomingRequests() {
+		int n = 0;
+		for (int t : relationships.values())
+			if (t == 3)
+				n++;
+		return n;
+	}
+
+	/** READY's presences: an array, or {"friends": [...], "guilds": [[...]]}. */
+	public void presences(JsonElement p) {
+		if (p == null)
+			return;
+		if (p.isJsonArray()) {
+			for (JsonElement e : p.getAsJsonArray())
+				if (e.isJsonObject())
+					presence(e.getAsJsonObject());
+		} else if (p.isJsonObject() && p.getAsJsonObject().has("friends")) {
+			presences(p.getAsJsonObject().get("friends"));
+		}
+	}
+
+	/** PRESENCE_UPDATE: someone's status and what they're doing. */
+	public void presence(JsonObject p) {
+		String id = p.has("user") && p.get("user").isJsonObject() ? Json.str(p.getAsJsonObject("user"), "id") : Json.str(p, "user_id");
+		if (id == null)
+			return;
+		DUser u = p.has("user") && p.getAsJsonObject("user").has("username") ? user(p.getAsJsonObject("user")) : users.computeIfAbsent(id, DUser::new);
+		if (p.has("status"))
+			u.status = Json.str(p, "status");
+		if (p.has("activities") && p.get("activities").isJsonArray()) {
+			u.customStatus = null;
+			u.activity = null;
+			for (JsonElement e : p.getAsJsonArray("activities")) {
+				if (!e.isJsonObject())
+					continue;
+				JsonObject a = e.getAsJsonObject();
+				int type = Json.integer(a, "type");
+				if (type == 4) {
+					u.customStatus = Json.str(a, "state");
+				} else if (u.activity == null) {
+					String verb = switch (type) {
+						case 1 -> "Streaming";
+						case 2 -> "Listening to";
+						case 3 -> "Watching";
+						case 5 -> "Competing in";
+						default -> "Playing";
+					};
+					String line = verb + " " + Json.str(a, "name");
+					String details = Json.str(a, "details"), state = Json.str(a, "state");
+					if (details != null)
+						line += ": " + details + (type == 2 && state != null ? " - " + state : "");
+					u.activity = line;
+				}
+			}
+		}
+		DGuild g = guilds.get(Json.str(p, "guild_id"));
+		if (g != null && g.members.get(id) != null)
+			g.members.get(id).status = u.status;
+	}
+
+	/** Bio / pronouns from /users/{id}/profile. */
+	public void profile(DUser u, JsonObject o) {
+		u.profileLoaded = true;
+		u.profileLoading = false;
+		if (o == null)
+			return;
+		JsonObject up = o.has("user_profile") && o.get("user_profile").isJsonObject() ? o.getAsJsonObject("user_profile") : null;
+		JsonObject gp = o.has("guild_member_profile") && o.get("guild_member_profile").isJsonObject() ? o.getAsJsonObject("guild_member_profile") : null;
+		String bio = gp != null ? Json.str(gp, "bio") : null;
+		if (bio == null || bio.isEmpty())
+			bio = up != null ? Json.str(up, "bio") : null;
+		if ((bio == null || bio.isEmpty()) && o.has("user") && o.get("user").isJsonObject())
+			bio = Json.str(o.getAsJsonObject("user"), "bio");
+		u.bio = bio == null || bio.isBlank() ? null : bio;
+		String pr = up != null ? Json.str(up, "pronouns") : null;
+		u.pronouns = pr == null || pr.isBlank() ? null : pr;
+		if (o.has("user") && o.get("user").isJsonObject())
+			user(o.getAsJsonObject("user"));
 	}
 
 	public void guildDelete(JsonObject o) {
@@ -225,7 +393,7 @@ public final class Store {
 	/** A server channel. Text (0), category (4) and announcement (5) channels are kept; voice, forums etc. aren't. */
 	public DChannel guildChannel(String guildId, JsonObject o) {
 		int type = Json.integer(o, "type");
-		if (type != 0 && type != 4 && type != 5)
+		if (type != 0 && type != 4 && type != 5 && type != 2 && type != 13)
 			return null;
 		DGuild g = guilds.get(guildId);
 		if (g == null)

@@ -41,6 +41,21 @@ public final class DGuild {
 	public Member me;
 	/** Bumped when roles / overwrites / your roles change, so cached channel permissions are recalculated. */
 	public int permVersion;
+	/** Who is in which voice channel: user id -> channel id. */
+	public final Map<String, String> voice = new java.util.LinkedHashMap<>();
+
+	/** People in a voice channel. */
+	public List<DUser> inVoice(DChannel c, Map<String, DUser> users) {
+		List<DUser> out = new ArrayList<>();
+		for (Map.Entry<String, String> e : voice.entrySet())
+			if (c.id.equals(e.getValue())) {
+				DUser u = users.get(e.getKey());
+				if (u != null)
+					out.add(u);
+			}
+		return out;
+	}
+
 	/** Last channel you had open here (to come back to it). */
 	public String lastChannelId;
 
@@ -162,7 +177,9 @@ public final class DGuild {
 
 	/** Channels you can see, in Discord's order: loose channels, then each category followed by its channels. */
 	public List<DChannel> orderedChannels() {
-		Comparator<DChannel> byPos = Comparator.<DChannel>comparingInt(c -> c.position).thenComparingLong(c -> Json.snowflake(c.id));
+		// Text channels first, then voice (like Discord), each by position.
+		Comparator<DChannel> byPos = Comparator.<DChannel>comparingInt(c -> c.isVoice() ? 1 : 0).thenComparingInt(c -> c.position)
+				.thenComparingLong(c -> Json.snowflake(c.id));
 		List<DChannel> loose = new ArrayList<>(), cats = new ArrayList<>();
 		Map<String, List<DChannel>> children = new HashMap<>();
 		for (DChannel c : channels) {
@@ -197,7 +214,7 @@ public final class DGuild {
 		if (muted)
 			return false;
 		for (DChannel c : channels)
-			if (!c.isCategory() && !c.muted && c.hasUnread() && canView(c))
+			if (!c.isCategory() && !c.isVoice() && !c.muted && c.hasUnread() && canView(c))
 				return true;
 		return false;
 	}

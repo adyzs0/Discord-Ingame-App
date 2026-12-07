@@ -53,6 +53,11 @@ public final class DChannel {
 		return type == 4;
 	}
 
+	/** Voice or stage channel (you can read its text chat; joining the call happens in Discord). */
+	public boolean isVoice() {
+		return type == 2 || type == 13;
+	}
+
 	public String title() {
 		if (name != null && !name.isEmpty())
 			return name;
