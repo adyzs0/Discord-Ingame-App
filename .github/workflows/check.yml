@@ -1,0 +1,32 @@
+name: Compile Check
+
+# Only compiles the code of an open pull request so build errors show up BEFORE merging.
+# It does not upload a jar or make a release - the real jar is still only built when you merge.
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Compile
+        run: ./gradlew compileJava
