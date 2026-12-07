@@ -3185,8 +3185,8 @@ public final class DiscordScreen extends Screen {
 			int scale = RemoteImages.guiScale();
 			RemoteImages.Loaded tex = RemoteImages.get(bannerUrl, (w - 2) * scale, (bh - 1) * scale);
 			if (tex != null) {
-				int tw = tex.width() / scale, th = tex.height() / scale;
-				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), x + 1 + (w - 2 - tw) / 2, y + 1 + (bh - 1 - th) / 2, 0f, 0f, tw, th,
+				int bw = tex.width() / scale, bth = tex.height() / scale;
+				ctx.drawTexture(RenderPipelines.GUI_TEXTURED, tex.id(), x + 1 + (w - 2 - bw) / 2, y + 1 + (bh - 1 - bth) / 2, 0f, 0f, bw, bth,
 						tex.width(), tex.height(), tex.width(), tex.height());
 			}
 		}
